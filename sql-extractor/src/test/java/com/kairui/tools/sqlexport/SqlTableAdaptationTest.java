@@ -62,8 +62,8 @@ class SqlTableAdaptationTest {
         SqlExtractionResult result = new SqlExtractor().extract(new String[]{"com.kairui.aimb.mapper.compatibility"},
                 xml, Map.of("sources", "xml"));
         assertTrue(result.sql().isEmpty());
-        assertTrue(result.exclusions().stream().anyMatch(skipped -> skipped.get("reason").contains("业务表名改写失败")));
-        assertTrue(result.errors().stream().anyMatch(error -> error.get("phase").equals("表名改写")));
+        assertTrue(result.exclusions().stream().anyMatch(skipped -> skipped.get("reason").contains("业务 SQL 适配失败")));
+        assertTrue(result.errors().stream().anyMatch(error -> error.get("phase").equals("SQL适配")));
     }
 
     private SqlExtractionResult extract() throws Exception {

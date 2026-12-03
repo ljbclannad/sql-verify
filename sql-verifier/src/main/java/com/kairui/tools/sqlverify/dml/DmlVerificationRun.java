@@ -12,11 +12,10 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.stream.Collectors;
 
 /** 单独串行调度写入用例；每侧清理完成再比较落盘，清理未确认立即停止新写入。 */
 public final class DmlVerificationRun {
@@ -29,19 +28,11 @@ public final class DmlVerificationRun {
     private record Selected(DmlCase query, DmlGuard.Plan plan) { }
 
     public Result run(VerificationConfig config, DmlManifest manifest) throws IOException {
-        // 步骤 1：连接前筛选用例并解析写入与回查；DELETE 和不支持结构在这里转为未执行条目。
+        // 步骤 1：连接前逐例解析写入与回查；DELETE 和不支持结构在这里转为未执行条目。
         if (!config.dmlMode()) throw new IllegalArgumentException("DML 运行需要 dmlCases 配置");
-        for (String table : config.allowedTables()) DmlGuard.table(table);
-        Set<String> selected = new HashSet<>(config.caseIds());
-        Set<String> known = new HashSet<>();
-        manifest.cases().forEach(query -> known.add(query.id()));
-        manifest.issues().forEach(issue -> known.add(issue.id()));
-        if (!known.containsAll(selected)) throw new IllegalArgumentException("caseIds 含不存在的用例 ID");
-        List<QueryIssue> issues = new ArrayList<>();
+        List<QueryIssue> issues = new ArrayList<>(manifest.issues());
         List<Selected> cases = new ArrayList<>();
-        for (QueryIssue issue : manifest.issues()) if (selected.isEmpty() || selected.contains(issue.id())) issues.add(issue);
         for (DmlCase query : manifest.cases()) {
-            if (!selected.isEmpty() && !selected.contains(query.id())) continue;
             try { cases.add(new Selected(query, DmlGuard.check(query, config.rows()))); }
             catch (IllegalArgumentException exception) { issues.add(new QueryIssue(query.id(), query.sql(), exception.getMessage())); }
         }
@@ -61,8 +52,13 @@ public final class DmlVerificationRun {
         DmlTableCheck.Cache targetMetadata = new DmlTableCheck.Cache();
         try (ExecutionReportWriter writer = ExecutionReportWriter.open(config.output(), redactor::redactValues, "cases")) {
             for (QueryIssue issue : issues) {
-                writer.append(Map.of("id", issue.id(), "sequence", ++sequence, "verification", "NOT_EXECUTED",
-                        "error", Map.of("stage", "INPUT", "message", issue.message())));
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("id", issue.id());
+                entry.put("sequence", ++sequence);
+                entry.put("sql", issue.sql());
+                entry.put("verification", "NOT_EXECUTED");
+                entry.put("error", Map.of("stage", "INPUT", "message", issue.message()));
+                writer.append(entry);
                 add(totals, "notExecuted");
             }
             for (Selected item : cases) {
@@ -128,7 +124,7 @@ public final class DmlVerificationRun {
                 }
             }
             int count = issues.size() + cases.size();
-            if (writer.completedQueries() != count) throw new IOException("DML 落盘数量与所选用例数不一致");
+            if (writer.completedQueries() != count) throw new IOException("DML 落盘数量与输入用例数不一致");
             Map<String, Object> metadata = new LinkedHashMap<>();
             metadata.put("createdAt", LocalDateTime.now().toString());
             metadata.put("mode", "DML_ROLLBACK");
@@ -136,13 +132,18 @@ public final class DmlVerificationRun {
             metadata.put("stopReason", stopReason);
             metadata.put("comparisonImplemented", true);
             metadata.put("rows", config.rows());
-            metadata.put("allowedTables", config.allowedTables());
+            metadata.put("tables", cases.stream().map(item -> tableName(item.plan().table())).distinct().toList());
             metadata.put("selectedCases", count);
             metadata.put("summary", totals);
             Path report = writer.finish(metadata);
             int exitCode = stopped ? 1 : count > 0 && totals.get("passed") == count ? 0 : 2;
             return new Result(report, count, totals.get("passed"), exitCode);
         }
+    }
+
+    private static String tableName(DmlGuard.Table table) {
+        return table.parts().stream().map(part -> part.quoted() ? "`" + part.name() + "`" : part.name())
+                .collect(Collectors.joining("."));
     }
 
     private static String verification(DmlSideExecutor.Result source, DmlSideExecutor.Result target,

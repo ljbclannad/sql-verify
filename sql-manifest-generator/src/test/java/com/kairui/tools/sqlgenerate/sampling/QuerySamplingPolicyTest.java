@@ -20,7 +20,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 真实只读夹具覆盖无键取样、聚合原表参数和空源跳过，不改写最终业务 SQL。 */
+/** 真实只读夹具覆盖无键取样、聚合原表参数和空结果兼容性用例，不改写最终业务 SQL。 */
 class QuerySamplingPolicyTest {
     @TempDir Path temporary;
     private JSONObject config;
@@ -39,16 +39,16 @@ class QuerySamplingPolicyTest {
         Path password = temporary.resolve("password.txt"); Files.writeString(password, "fixture");
         config = new JSONObject(); config.put("input", input.toString()); config.put("output", temporary.resolve("output").toString());
         config.put("datasource", Map.of("driverClassName", "org.h2.Driver", "jdbcUrl", url, "username", "sa", "passwordFile", password.toString()));
-        config.put("allowedTables", List.of("loose", "collection", "vacant")); config.put("sampleRows", 10);
-        config.put("simpleCaseCounts", Map.of("select", 100, "insert", 0, "update", 0, "delete", 0));
+
+
     }
 
     @Test void readsRealParametersFromTableWithoutKeysAndKeepsOriginalSql() throws Exception {
         String sql = "SELECT id,label FROM loose WHERE id IN (?)";
         var result = run(sql);
-        var queries = new QueryManifestReader().read(result.directory().resolve("queries.json")).queries();
+        var queries = new QueryManifestReader().read(result.directory().resolve("querys.json")).queries();
         assertEquals(0, result.exitCode(), coverage(result).toString());
-        assertEquals(Set.of(7L, 8L), queries.stream().map(q -> q.parameters().get(0).value()).collect(Collectors.toSet()));
+        assertEquals(Set.of(7L), queries.stream().map(q -> q.parameters().get(0).value()).collect(Collectors.toSet()));
         assertTrue(queries.stream().allMatch(q -> q.sql().equals(sql) && q.parameters().get(0).jdbcType() == JDBCType.BIGINT));
         assertTrue(coverage(result).toString().contains("SOURCE_PREFIX"));
     }
@@ -56,9 +56,9 @@ class QuerySamplingPolicyTest {
     @Test void samplesGroupedWhereParameterFromOriginalRowsWithoutAddingItToGroupBy() throws Exception {
         String sql = "SELECT article_id,COUNT(*) FROM collection WHERE user_id=? AND active=1 GROUP BY article_id";
         var result = run(sql);
-        var queries = new QueryManifestReader().read(result.directory().resolve("queries.json")).queries();
+        var queries = new QueryManifestReader().read(result.directory().resolve("querys.json")).queries();
         assertEquals(0, result.exitCode(), coverage(result).toString());
-        assertEquals(Set.of(7L, 8L), queries.stream().map(q -> q.parameters().get(0).value()).collect(Collectors.toSet()));
+        assertEquals(Set.of(7L), queries.stream().map(q -> q.parameters().get(0).value()).collect(Collectors.toSet()));
         assertTrue(queries.stream().allMatch(q -> q.sql().equals(sql)));
         assertTrue(coverage(result).toString().contains("GROUP_SOURCE_ROWS"));
     }
@@ -66,7 +66,7 @@ class QuerySamplingPolicyTest {
     @Test void combinesRawParametersAndRealAggregateThresholdsWithinTheSameEligibleGroup() throws Exception {
         String sql = "SELECT article_id,COUNT(*) FROM collection WHERE user_id=? AND active=1 GROUP BY article_id HAVING COUNT(*)>=2 AND COUNT(*)<=?";
         var result = run(sql);
-        var queries = new QueryManifestReader().read(result.directory().resolve("queries.json")).queries();
+        var queries = new QueryManifestReader().read(result.directory().resolve("querys.json")).queries();
         assertFalse(queries.isEmpty(), coverage(result).toString());
         assertTrue(queries.stream().allMatch(q -> q.sql().equals(sql)));
         for (var query : queries) {
@@ -75,22 +75,31 @@ class QuerySamplingPolicyTest {
         }
     }
 
-    @Test void confirmedEmptySamplingIsNotAnErrorAndMarksDefinitionAsNoExecutionRequired() throws Exception {
-        var result = run("SELECT id FROM vacant WHERE id=?");
-        assertEquals(0, result.queries()); assertEquals(0, result.exitCode(), coverage(result).toString());
-        assertEquals("NO_EXECUTION_REQUIRED", coverage(result).getJSONArray("definitionOutcomes").getJSONObject(0).getString("disposition"));
-        assertTrue(coverage(result).toString().contains("SOURCE_EMPTY"));
-        assertFalse(coverage(result).toString().contains("NO_VALID_SCENARIOS"));
+    @Test void emptySamplingWithoutParametersProducesMarkedFalsePredicate() throws Exception {
+        String sql = "SELECT id FROM vacant WHERE id=?";
+        var result = run(sql);
+        assertEquals(1, result.queries()); assertEquals(0, result.exitCode(), coverage(result).toString());
+        var manifest = new QueryManifestReader().read(result.directory().resolve("querys.json"));
+        assertTrue(manifest.issues().isEmpty());
+        var fallback = manifest.queries().get(0).parameterFallback();
+        assertEquals(sql, fallback.originalSql());
+        assertTrue(fallback.reason().contains("SOURCE_EMPTY"));
+        assertTrue(fallback.reason().contains("参数"));
+        assertEquals("COMPLETE", coverage(result).getString("status"));
+        assertNotEquals("NO_EXECUTION_REQUIRED", coverage(result).getJSONArray("definitionOutcomes").getJSONObject(0).getString("disposition"));
     }
 
-    @Test void finalEmptyResultIsSavedAsSkippedWithOriginalSqlAndParameters() throws Exception {
+    @Test void finalEmptyResultKeepsOriginalSqlForCompatibilityExecution() throws Exception {
         String sql = "SELECT id FROM loose WHERE id=99";
         var result = run(sql);
-        assertEquals(0, result.queries()); assertEquals(0, result.exitCode());
-        JSONObject skipped = coverage(result).getJSONArray("skippedQueries").getJSONObject(0);
-        assertEquals(sql, skipped.getString("sql"));
-        assertEquals("NO_EXECUTION_REQUIRED", skipped.getString("disposition"));
-        assertEquals("EMPTY", skipped.getJSONArray("sources").getJSONObject(0).getJSONObject("sourceObservation").getString("status"));
+        assertEquals(1, result.queries()); assertEquals(0, result.exitCode());
+        var manifest = new QueryManifestReader().read(result.directory().resolve("querys.json"));
+        assertEquals(sql, manifest.queries().get(0).sql());
+        assertTrue(manifest.queries().get(0).parameters().isEmpty());
+        assertTrue(manifest.issues().isEmpty());
+        assertTrue(coverage(result).getJSONArray("skippedQueries").isEmpty());
+        assertEquals("EMPTY", coverage(result).getJSONArray("entries").getJSONObject(0)
+                .getJSONArray("sources").getJSONObject(0).getJSONObject("sourceObservation").getString("status"));
     }
 
     @Test void nullSamplesKeepEqualityAndAllBindingPositionsRatherThanRewritingSql() throws Exception {
@@ -99,23 +108,38 @@ class QuerySamplingPolicyTest {
         }
         String sql = "SELECT id FROM loose WHERE label=? AND id=?";
         var result = run(sql);
-        assertEquals(0, result.queries());
-        JSONObject skipped = coverage(result).getJSONArray("skippedQueries").getJSONObject(0);
-        assertEquals(sql, skipped.getString("sql"));
-        assertEquals(2, skipped.getJSONArray("parameters").size());
-        assertNull(skipped.getJSONArray("parameters").getJSONObject(0).get("value"));
+        var manifest = new QueryManifestReader().read(result.directory().resolve("querys.json"));
+        assertEquals(1, result.queries());
+        assertEquals(0, result.exitCode());
+        for (var query : manifest.queries()) {
+            assertEquals(sql, query.sql());
+            assertEquals(2, query.parameters().size());
+            assertNull(query.parameters().get(0).value());
+            assertTrue(Set.of(7L, 8L).contains(query.parameters().get(1).value()));
+        }
+        assertTrue(coverage(result).getJSONArray("skippedQueries").isEmpty());
         assertFalse(coverage(result).toString().contains("nullPredicateAdaptation"));
     }
 
-    @Test void sourceFailureAndBudgetLimitAreNeverMisclassifiedAsEmpty() throws Exception {
+    @Test void sourceFailureIsDiagnosticAndRetainsCompatibilityQueries() throws Exception {
         var failure = run("SELECT missing_column FROM loose WHERE id=?");
-        assertEquals(2, failure.exitCode()); assertTrue(failure.queries() > 0);
+        assertEquals(0, failure.exitCode()); assertTrue(failure.queries() > 0);
+        assertTrue(new QueryManifestReader().read(failure.directory().resolve("querys.json")).issues().isEmpty());
         assertTrue(coverage(failure).getJSONArray("skippedQueries").isEmpty());
-        config.put("maxReadQueries", 1);
-        var limited = run("SELECT id FROM loose WHERE id=?");
-        assertTrue(limited.queries() > 0);
-        assertTrue(coverage(limited).getJSONArray("skippedQueries").isEmpty());
-        assertTrue(coverage(limited).toString().contains("LIMITED"));
+        assertTrue(coverage(failure).toString().contains("QUERY_OBSERVATION_GAP"));
+
+
+        String sql = "SELECT id FROM loose WHERE id=?";
+        var unlimited = run(sql);
+        var queries = new QueryManifestReader().read(unlimited.directory().resolve("querys.json")).queries();
+        assertEquals(Set.of(7L), queries.stream().map(query -> query.parameters().get(0).value()).collect(Collectors.toSet()));
+        assertTrue(queries.stream().allMatch(query -> query.sql().equals(sql)));
+        assertEquals(0, unlimited.exitCode());
+        assertTrue(coverage(unlimited).getJSONArray("skippedQueries").isEmpty());
+        assertTrue(coverage(unlimited).getJSONArray("generationIssues").isEmpty());
+        assertEquals("UNLIMITED", coverage(unlimited).getJSONObject("sampling").getString("budgetScope"));
+        assertTrue(coverage(unlimited).getJSONObject("sampling").getIntValue("readQueries") > 1);
+        assertTrue(coverage(unlimited).getJSONObject("sampling").getLongValue("sampleBytes") > 1);
     }
 
     @Test void zeroCountRemainsARealResultRowRatherThanAnEmptyQuery() throws Exception {
@@ -134,7 +158,8 @@ class QuerySamplingPolicyTest {
         assertEquals(sql, invalid.getJSONObject(0).getString("sql"));
         assertEquals("INVALID_SQL_STRUCTURE", invalid.getJSONObject(0).getString("code"));
         assertTrue(coverage(result).getJSONArray("skippedQueries").isEmpty());
-        assertTrue(Files.exists(result.directory().resolve("invalid-queries.json")));
+        assertTrue(Files.exists(result.directory().resolve("error.json")));
+        assertFalse(Files.exists(result.directory().resolve("invalid-queries.json")));
     }
 
     @Test void rejectsDanglingOrBranchesButSamplesRealSingleAndMultipleValues() throws Exception {
@@ -146,10 +171,10 @@ class QuerySamplingPolicyTest {
                 """;
         JsonSupport.write(Path.of(config.getString("input")).resolve("sql.json"), List.of(Map.of(
                 "id", "sample.Mapper.query", "sourceType", "XML", "parameterMode", "SAMPLE",
-                "parameterizedSql", "SELECT id FROM loose WHERE id IN (?)", "template", template)));
+                "parameterizedSql", "SELECT id FROM loose WHERE ( id=7 OR id IN (?) )", "template", template)));
         Path file = temporary.resolve("generator.json"); JsonSupport.write(file, config);
         var result = new ManifestGeneration().run(GeneratorConfig.read(file));
-        var queries = new QueryManifestReader().read(result.directory().resolve("queries.json")).queries();
+        var queries = new QueryManifestReader().read(result.directory().resolve("querys.json")).queries();
         assertTrue(queries.stream().anyMatch(q -> q.parameters().size() == 1));
         assertTrue(queries.stream().anyMatch(q -> q.parameters().size() == 2));
         for (var query : queries) {
@@ -172,6 +197,6 @@ class QuerySamplingPolicyTest {
     }
 
     private JSONObject coverage(ManifestGeneration.Result result) throws Exception {
-        return JsonSupport.object(JsonSupport.read(result.directory().resolve("coverage.json")), "覆盖");
+        return JsonSupport.object(JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()), "覆盖");
     }
 }

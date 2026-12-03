@@ -4,7 +4,7 @@ import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.input.ExtractionCatalog;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
 import com.kairui.tools.sqlgenerate.sql.InvalidQueryStructure;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
+import com.kairui.tools.sqlgenerate.support.SamplingIssue;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 
@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 public final class ExpandedSqlSamples {
     private static final Pattern WRAPPER = Pattern.compile("[$#]\\{\\s*ew\\.");
     public record Result(List<JSONObject> scenarios, Map<String, Object> evidence,
-                         List<String> gaps, List<GenerationLimit> limits) { }
+                         List<String> gaps, List<SamplingIssue> issues) { }
 
     /** MP 注入的动态模板和明确引用 Wrapper 的模板使用提取结果；普通 XML 保持原求值路径。 */
     public static boolean applies(ExtractionCatalog.Definition definition) {
@@ -48,7 +48,7 @@ public final class ExpandedSqlSamples {
         private final JdbcSamples samples;
         private final Map<String, List<String>> inputs = new LinkedHashMap<>();
         private final List<String> gaps = new ArrayList<>();
-        private final List<GenerationLimit> limits = new ArrayList<>();
+        private final List<SamplingIssue> issues = new ArrayList<>();
         private final List<Map<String, Object>> emptyStructures = new ArrayList<>();
         private final List<Map<String, Object>> invalidQueries = new ArrayList<>();
         private final List<JSONObject> scenarios = new ArrayList<>();
@@ -80,15 +80,12 @@ public final class ExpandedSqlSamples {
             }
         }
 
-        /** 逐结构检查预算、有效性和操作类型；单个结构失败记录缺口，继续处理后续结构。 */
+        /** 逐结构检查有效性和操作类型；单个结构失败记录缺口，继续处理后续结构。 */
         private void sampleStructures() {
             for (var input : inputs.entrySet()) {
                 Map<String, Object> origin = Map.of("locations", List.copyOf(input.getValue()),
                         "sqlFingerprint", JsonSupport.hash(input.getKey()), "templateReplayed", false);
                 try {
-                    if (scenarios.size() >= config.maxAttempts()) {
-                        limits.add(new GenerationLimit("ATTEMPT_LIMIT", "已展开 SQL 的场景总数达到候选预算，剩余结构未采样")); break;
-                    }
                     String invalid = InvalidQueryStructure.reason(input.getKey());
                     if (invalid != null) {
                         Map<String, Object> rejection = new LinkedHashMap<>(InvalidQueryStructure.evidence(input.getKey(), invalid));
@@ -110,8 +107,11 @@ public final class ExpandedSqlSamples {
 
         /** 无参数查询直接生成场景；其余结构委托查询或 DML 采样，并收集采样依据。 */
         private List<JSONObject> sampleStructure(String sql, SqlShape.Shape shape, Map<String, Object> origin) throws Exception {
+            // 先按原定义精确匹配身份，再建立固定定义；不能把顶层路径误套到另一个变体。
+            JSONObject original = new JSONObject(definition.original());
+            if (shape.operation().equals("SELECT")) original.put("parameterPaths", ProjectionParameters.paths(definition, sql));
             var fixed = new ExtractionCatalog.Definition(definition.id(), definition.sourceType(), definition.source(),
-                    definition.databaseId(), null, sql, definition.status(), definition.original());
+                    definition.databaseId(), null, sql, definition.status(), original);
             var plan = TemplateEngine.plan(fixed);
             List<JSONObject> generated;
             if (shape.operation().equals("SELECT") && shape.parameterCount() == 0) {
@@ -121,26 +121,23 @@ public final class ExpandedSqlSamples {
                 if (config.datasource() == null) throw new IllegalArgumentException("已展开的带参数 SQL 需要只读数据源或显式固定 JDBC 参数");
                 if (shape.operation().equals("SELECT")) {
                     var result = AutomaticQuerySamples.generate(fixed, plan, profile, config, samples);
-                    generated = result.scenarios(); gaps.addAll(result.gaps()); limits.addAll(result.limits());
+                    generated = result.scenarios(); gaps.addAll(result.gaps()); issues.addAll(result.issues());
                     structures.add(Map.of("extractedSql", origin, "sampling", result.evidence()));
                     if ("EMPTY".equals(result.evidence().get("sourceDataStatus"))) {
                         emptyStructures.add(Map.of("sql", sql, "sampling", result.evidence(), "extractedSql", origin));
                     }
                 } else {
                     var result = AutomaticDmlSamples.generate(plan, profile, config, samples);
-                    generated = result.scenarios(); gaps.addAll(result.gaps()); limits.addAll(result.limits());
+                    generated = result.scenarios(); gaps.addAll(result.gaps()); issues.addAll(result.issues());
                     structures.add(Map.of("extractedSql", origin, "sampling", result.evidence()));
                 }
             }
             return generated;
         }
 
-        /** 按生成顺序补充场景名称与提取来源；达到总预算后停止追加。 */
+        /** 按生成顺序补充场景名称与提取来源；全部追加，不按数量截断。 */
         private void appendScenarios(String sql, Map<String, Object> origin, List<JSONObject> generated) {
             for (var scene : generated) {
-                if (scenarios.size() >= config.maxAttempts()) {
-                    limits.add(new GenerationLimit("ATTEMPT_LIMIT", "已展开 SQL 的场景总数达到候选预算，剩余参数未生成")); break;
-                }
                 scene.put("name", "extracted-" + (scenarios.size() + 1));
                 scene.put("extractedSql", sql); scene.put("extractedSqlEvidence", origin);
                 scenarios.add(scene);
@@ -152,10 +149,10 @@ public final class ExpandedSqlSamples {
             return new Result(List.copyOf(scenarios), Map.of("mode", "EXTRACTED_SQL", "templateReplayed", false,
                     "structureCount", inputs.size(), "scenarioCount", scenarios.size(), "structures", structures,
                     "sourceEmptyStructures", emptyStructures, "invalidQueries", invalidQueries,
-                    "sourceDataStatus", scenarios.isEmpty() && gaps.isEmpty() && limits.isEmpty() && emptyStructures.size() == inputs.size()
+                    "sourceDataStatus", scenarios.isEmpty() && gaps.isEmpty() && issues.isEmpty() && emptyStructures.size() == inputs.size()
                             ? "EMPTY" : "NOT_CONFIRMED_EMPTY",
                     "meaning", "仅使用已提取的固定 SQL；不声明原 Wrapper 或动态模板的全部路径覆盖"),
-                    gaps.stream().distinct().toList(), List.copyOf(limits));
+                    gaps.stream().distinct().toList(), List.copyOf(issues));
         }
 
     }

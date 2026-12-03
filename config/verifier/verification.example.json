@@ -1,28 +1,6 @@
 {
   "queries": "../../examples/verifier/queries.basic.json",
   "output": "../../build/sql-verification",
-  "rows": 30,
-  "concurrency": 16,
-  "queryTimeoutSeconds": 30,
-  "maxResultBytes": 5242880,
-  "comparison": {
-    "orderedQueryIds": [],
-    "stableRangeQueryIds": [],
-    "expectedEmptyQueryIds": []
-  },
-  "queryIds": [
-    "smoke.ping",
-    "smoke.string",
-    "smoke.integer",
-    "smoke.bigint",
-    "smoke.decimal",
-    "smoke.boolean",
-    "smoke.date",
-    "smoke.time",
-    "smoke.timestamp",
-    "smoke.null",
-    "smoke.rows31"
-  ],
   "datasources": {
     "source": {
       "driverClassName": "com.mysql.cj.jdbc.Driver",

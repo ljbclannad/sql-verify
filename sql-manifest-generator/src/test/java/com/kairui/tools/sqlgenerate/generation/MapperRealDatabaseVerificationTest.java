@@ -1,5 +1,6 @@
 package com.kairui.tools.sqlgenerate.generation;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.input.ExtractionCatalog;
 import com.kairui.tools.sqlgenerate.input.XmlResources;
@@ -34,13 +35,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 指定 UserDoctorMapper 的只读回归；读取已列明的六张表，保留原模板，不执行 DML 或创建数据。 */
 class MapperRealDatabaseVerificationTest {
+    private final InputFixture inputFixture = new InputFixture();
     private static final String NAMESPACE = "com.kairui.aimb.mapper.ai.user.UserDoctorMapper.";
     private static final Set<String> METHODS = Set.of("findAllByOrgList", "findCacheList", "findDetail", "findDetailList",
             "findDoctorByOrgCode", "findList", "findLoginVo", "findQueryList", "findTeamUserIdList", "findUserIdByOrgCode");
     private static final Set<String> TABLES = Set.of("ai_user", "ai_user_doctor", "ai_department", "ai_user_org_code_relation",
             "ai_user_team_member_relation", "ai_user_relation");
 
-    /** 此样例仅校验通用自动流程：不给 statements、bindings 或具名业务参数，也不调用专用 sample 方法。 */
+    /** 此样例仅校验通用自动流程：不给 generation、bindings 或具名业务参数，也不调用专用 sample 方法。 */
     @Test void automaticallySamplesSelectedMapperWithoutBusinessParameterConfiguration() throws Exception {
         Path selected = Path.of(System.getProperty("sqlRegressionFile"));
         var catalog = ExtractionCatalog.read(selected.getParent().getParent());
@@ -64,10 +66,10 @@ class MapperRealDatabaseVerificationTest {
             resources.add(Map.of("path", xml.toString(), "sha256", JsonSupport.hash(Files.readString(xml))));
         }
         Path configFile = run.resolve("generator.json");
-        JsonSupport.write(configFile, Map.of("input", "export", "output", "generated", "datasource", datasources.get("source"),
-                "allowedTables", TABLES.stream().sorted().toList(), "xmlResources", resources, "sampleRows", 3, "maxCandidateAttempts", 128));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(configFile));
-        JSONObject coverage = JsonSupport.object(JsonSupport.read(generated.directory().resolve("coverage.json")), "覆盖");
+        JsonSupport.write(configFile, Map.of("input", "export", "output", "generated", "datasource", datasources.get("source")));
+        inputFixture.xmlResources(resources);
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(configFile)));
+        JSONObject coverage = JsonSupport.object(JSONObject.parseObject(new JSONObject(generated.evidence()).toJSONString()), "覆盖");
         Set<String> methods = new LinkedHashSet<>();
         for (Object entry : coverage.getJSONArray("entries")) {
             for (Object source : JsonSupport.object(entry, "条目").getJSONArray("sources")) {
@@ -75,19 +77,16 @@ class MapperRealDatabaseVerificationTest {
             }
         }
         assertEquals(METHODS, methods, "通用流程应覆盖全部定义，证据目录：" + run);
-        assertEquals(10, coverage.getIntValue("maxXmlScenariosPerStatement"));
-        for (Object count : coverage.getJSONObject("xmlScenarios").values()) {
-            assertTrue(((Number) count).intValue() <= 10, "每个定义最多交付 10 条有效组合");
-        }
+
         assertEquals(0, generated.dmlCases());
-        var manifest = JsonSupport.object(JsonSupport.read(generated.directory().resolve("queries.json")), "清单");
+        var manifest = JsonSupport.object(JsonSupport.read(generated.directory().resolve("querys.json")), "清单");
         for (Object entry : manifest.getJSONArray("queries")) {
             JSONObject query = JsonSupport.object(entry, "查询");
             assertTrue(TABLES.containsAll(new TablesNamesFinder().getTableList(CCJSqlParserUtil.parse(query.getString("sql")))));
         }
         Path verifyConfig = run.resolve("verification-config.json");
-        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("queries.json").toString(), "output", run.resolve("verification").toString(),
-                "datasources", datasources, "rows", 30, "concurrency", 16, "queryTimeoutSeconds", 15, "maxResultBytes", 524288));
+        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("querys.json").toString(), "output", run.resolve("verification").toString(),
+                "datasources", datasources));
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         Process process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("sqlVerifierLib") + File.separator + "*",
                 "com.kairui.tools.sqlverify.SqlVerifyMain", "--config", verifyConfig.toString())
@@ -97,9 +96,9 @@ class MapperRealDatabaseVerificationTest {
             Path reportFile;
             try (var files = Files.walk(run.resolve("verification"))) { reportFile = files.filter(p -> p.getFileName().toString().equals("verification.json")).findFirst().orElseThrow(); }
             JSONObject report = JsonSupport.object(JsonSupport.read(reportFile), "双库报告");
-            JsonSupport.write(run.resolve("summary.json"), Map.of("verificationReport", reportFile.toString(), "coverageReport", generated.directory().resolve("coverage.json").toString(),
+            JsonSupport.write(run.resolve("summary.json"), Map.of("verificationReport", reportFile.toString(), "queryManifest", generated.directory().resolve("querys.json").toString(),
                     "generationExitCode", generated.exitCode(), "processExitCode", process.exitValue(), "statistics", report.get("summary"),
-                    "scope", "通用自动采样；无 statements/bindings/手写业务样本；UserDoctorMapper 仅为回归输入；无 DML"));
+                    "scope", "通用自动采样；无 generation/bindings/手写业务样本；UserDoctorMapper 仅为回归输入；无 DML"));
             System.out.println("自动采样真实回归结果目录：" + run);
             assertEquals(2, process.exitValue());
             assertEquals(generated.queries(), report.getJSONObject("summary").getIntValue("selectedQueries"));
@@ -157,9 +156,10 @@ class MapperRealDatabaseVerificationTest {
             resourceConfig.add(Map.of("path", xml.toString(), "sha256", JsonSupport.hash(Files.readString(xml))));
         }
         JSONObject resourcesRoot = new JSONObject(); resourcesRoot.put("xmlResources", resourceConfig);
+        inputFixture.xmlResources(resourceConfig);
         XmlResources resources = XmlResources.read(resourcesRoot, run);
         List<Map<String, Object>> plans = new ArrayList<>();
-        Map<String, Object> statements = new LinkedHashMap<>();
+        Map<String, Object> generation = new LinkedHashMap<>();
         for (var definition : definitions) {
             TemplateEngine.Plan plan = TemplateEngine.plan(definition, resources);
             if (!resourceConfig.isEmpty()) assertNotNull(plan.xmlEvidence().get("matchedAs"), "指定 XML 未匹配当前 Mapper");
@@ -178,27 +178,26 @@ class MapperRealDatabaseVerificationTest {
                 }
                 scenarios.add(Map.of("name", scene.name(), "expand", false, "values", encoded));
             }
-            statements.put(definition.id(), Map.of("scenarios", scenarios));
+            generation.put(definition.id(), Map.of("scenarios", scenarios));
         }
+        inputFixture.generation(generation);
         Path generatorConfig = run.resolve("generator.json");
-        JsonSupport.write(generatorConfig, Map.of("input", "export", "output", "generated", "statements", statements,
-                "xmlResources", resourceConfig, "maxCandidateAttempts", 64, "maxXmlScenariosPerStatement", 256));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(generatorConfig));
+        JsonSupport.write(generatorConfig, Map.of("input", "export", "output", "generated"));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorConfig)));
         assertEquals(0, generated.exitCode(), "业务矩阵不含空列表，不应再产生空集合拒绝或其他生成缺口");
         assertEquals(0, generated.dmlCases()); assertTrue(generated.queries() > METHODS.size());
-        JSONObject coverage = JsonSupport.object(JsonSupport.read(generated.directory().resolve("coverage.json")), "覆盖报告");
+        JSONObject coverage = JsonSupport.object(JSONObject.parseObject(new JSONObject(generated.evidence()).toJSONString()), "覆盖报告");
         assertDynamicCoverage(coverage);
         // 最终 SQL 与参数必须通过生成器分析/契约校验；业务矩阵只使用 null 或非空集合。
-        JSONObject manifest = JsonSupport.object(JsonSupport.read(generated.directory().resolve("queries.json")), "清单");
+        JSONObject manifest = JsonSupport.object(JsonSupport.read(generated.directory().resolve("querys.json")), "清单");
         for (Object entry : manifest.getJSONArray("queries")) {
             String sql = JsonSupport.object(entry, "查询").getString("sql");
             assertEquals("SELECT", SqlShape.analyze(sql).operation());
             assertTrue(TABLES.containsAll(new TablesNamesFinder().getTableList(CCJSqlParserUtil.parse(sql))));
         }
         Path verifyConfig = run.resolve("verification-config.json");
-        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("queries.json").toString(),
-                "output", run.resolve("verification").toString(), "datasources", datasources,
-                "rows", 30, "concurrency", 16, "queryTimeoutSeconds", 15, "maxResultBytes", 524288));
+        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("querys.json").toString(),
+                "output", run.resolve("verification").toString(), "datasources", datasources));
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         Process process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("sqlVerifierLib") + File.separator + "*",
                 "com.kairui.tools.sqlverify.SqlVerifyMain", "--config", verifyConfig.toString())

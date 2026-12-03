@@ -3,7 +3,6 @@ package com.kairui.tools.sqlgenerate.sampling;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.parameter.ParameterCodec;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 
@@ -35,7 +34,7 @@ import java.util.Locale;
 
 /** 只读事务中读取元数据、固定样本和前置记录；从不执行 update、DDL 或 commit。 */
 public final class JdbcSamples implements AutoCloseable {
-    record RelationalSample(List<List<QueryParameter>> rows, boolean truncated) { }
+    record RelationalSample(List<List<QueryParameter>> rows) { }
     private record LookupKey(String table, List<String> columns, Map<String, QueryParameter> conditions, List<SqlShape.Filter> filters) { }
     public record Column(String name, JDBCType type, boolean nullable, String defaultValue, int size, int scale) { }
     public record Table(String catalog, String schema, String name, String sqlName, Map<String, Column> columns,
@@ -53,15 +52,24 @@ public final class JdbcSamples implements AutoCloseable {
     private final Map<String, Map<String, Object>> queryObservations = new LinkedHashMap<>();
     private final Map<String, Long> queryCounts = new LinkedHashMap<>();
     private Connection connection;
+    private int sessions;
+    private String disconnectedReason;
+    private final List<Map<String, Object>> reconnections = new ArrayList<>();
     private int queries;
     private long bytes;
-
     public JdbcSamples(GeneratorConfig config) { this.config = config; }
 
     public void connect() throws Exception { connection(); }
 
     private Connection connection() throws Exception {
-        if (connection != null) return connection;
+        if (connection != null) {
+            try {
+                if (!connection.isClosed()) return connection;
+            } catch (SQLException failure) {
+                if (!connectionFailure(failure)) throw failure;
+            }
+            discardConnection("CONNECTION_CLOSED");
+        }
         if (config.datasource() == null) throw new IllegalArgumentException("此用例需要只读数据源");
         var ds = config.datasource();
         String password = ds.passwordFile() != null ? Files.readString(ds.passwordFile()).stripTrailing()
@@ -75,25 +83,40 @@ public final class JdbcSamples implements AutoCloseable {
         properties.setProperty("password", password);
         properties.setProperty("connectTimeout", "10000");
         properties.setProperty("socketTimeout", "30000");
-        Connection opened = DriverManager.getConnection(ds.url(), properties);
+        Connection opened;
+        try { opened = DriverManager.getConnection(ds.url(), properties); }
+        catch (SQLException failure) {
+            if (sessions > 0) reconnections.add(Map.of("previousSession", sessions, "status", "FAILED", "reason", "连接重建失败（" + failure.getClass().getSimpleName() + "）"));
+            throw failure;
+        }
         try {
             opened.setReadOnly(true);
             opened.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
             opened.setAutoCommit(false);
             connection = opened;
+            sessions++;
+            if (sessions > 1) {
+                reconnections.add(Map.of("previousSession", sessions - 1, "session", sessions, "status", "SUCCESS",
+                        "reason", disconnectedReason == null ? "CONNECTION_CLOSED" : disconnectedReason,
+                        "cache", "CLEARED", "consistency", "新只读事务；跨会话不保证同一快照"));
+                System.err.println("采样只读连接已重建，当前会话 " + sessions + "，旧会话缓存已清空；跨会话不保证同一快照。");
+            }
+            disconnectedReason = null;
             return connection;
         } catch (Exception e) { opened.close(); throw e; }
     }
 
     /** 原引用逐一校验可选排除名单；同一实际表的不同写法复用列、键及写入环境元数据。 */
     public Table table(String reference) throws Exception {
+        connection();
+        try { return tableInSession(reference); }
+        catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
+    }
+
+    private Table tableInSession(String reference) throws Exception {
         if (tables.containsKey(reference)) return tables.get(reference);
         String[] identity = resolve(reference);
-        for (String excluded : config.excludedTables()) {
-            if (List.of(identity).equals(List.of(resolve(excluded)))) {
-                throw new IllegalArgumentException("采样表属于 excludedTables");
-            }
-        }
+
         String identityKey = GeneratorConfig.tableKey(identity[0], identity[1], identity[2]);
         Table existing = tablesByIdentity.get(identityKey);
         if (existing != null) {
@@ -143,7 +166,10 @@ public final class JdbcSamples implements AutoCloseable {
                 : SqlShape.quote(identity[1]) + "." + SqlShape.quote(identity[2]);
         boolean eligible;
         try { eligible = !generatedColumns && !keys.isEmpty() && unsupportedIndexes.isEmpty() && noSideEffects(identity); }
-        catch (SQLException e) { eligible = false; } // 写入环境信息不可见时不影响只读查询场景。
+        catch (SQLException e) {
+            if (connectionFailure(e)) throw e;
+            eligible = false;
+        } // 写入环境信息不可见时不影响只读查询场景，断连不能缓存为完整元数据。
         Table table = new Table(identity[0], identity[1], identity[2], sqlName, columns, List.copyOf(keys), eligible);
         tablesByIdentity.put(identityKey, table);
         tables.put(reference, table);
@@ -218,8 +244,9 @@ public final class JdbcSamples implements AutoCloseable {
         return true;
     }
 
-    /** 写入通道按表缓存 CHECK 检查；只查询时不消耗写入约束检查的读取预算。 */
+    /** 写入通道按表缓存 CHECK 检查；纯查询不触发写入约束检查。 */
     boolean dmlEligible(Table table) throws Exception {
+        connection();
         if (!table.dmlEligible()) return false;
         if (dmlChecks.containsKey(table.identity())) return dmlChecks.get(table.identity());
         String sql = "SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_TYPE = 'CHECK'";
@@ -228,7 +255,7 @@ public final class JdbcSamples implements AutoCloseable {
             statement.setString(1, config.datasource().url().startsWith("jdbc:h2:") ? table.schema() : table.catalog());
             statement.setString(2, table.name());
             try (ResultSet result = statement.executeQuery()) { eligible = result.next() && result.getLong(1) == 0 && !result.next(); }
-        }
+        } catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
         dmlChecks.put(table.identity(), eligible); return eligible;
     }
 
@@ -236,23 +263,25 @@ public final class JdbcSamples implements AutoCloseable {
 
     /** 写入附加条件先交给数据库筛选，避免采样前缀都是空值或已达目标状态。 */
     List<Map<String, QueryParameter>> rows(Table table, List<SqlShape.Filter> filters) throws Exception {
+        connection();
         String predicate = filterSql(table, filters);
         String sampleKey = table.identity() + predicate;
         if (samples.containsKey(sampleKey)) return samples.get(sampleKey);
         List<String> columns = table.columns.values().stream().filter(c -> c.type != null).map(Column::name).toList();
         String order = table.keys.isEmpty() ? "" : " ORDER BY " + String.join(", ", table.keys.get(0).stream().map(SqlShape::quote).toList());
-        List<Map<String, QueryParameter>> result = read(table, columns, (predicate.isEmpty() ? "" : " WHERE " + predicate) + order, List.of(), config.sampleRows());
+        List<Map<String, QueryParameter>> result = read(table, columns, (predicate.isEmpty() ? "" : " WHERE " + predicate) + order, List.of(), false);
         samples.put(sampleKey, result);
         return result;
     }
 
-    /** 同一只读事务复用完整回查；键隔离表、投影顺序和类型化条件，失败不缓存，命中不重复消耗预算。 */
+    /** 同一只读事务复用完整回查；键隔离表、投影顺序和类型化条件，失败不缓存，命中不重复读取。 */
     List<Map<String, QueryParameter>> lookup(Table table, List<String> columns, Map<String, QueryParameter> conditions) throws Exception {
         return lookup(table, columns, conditions, List.of());
     }
 
     List<Map<String, QueryParameter>> lookup(Table table, List<String> columns, Map<String, QueryParameter> conditions,
                                            List<SqlShape.Filter> filters) throws Exception {
+        connection();
         if (conditions.isEmpty()) throw new IllegalArgumentException("回查必须明确定位");
         String extra = filterSql(table, filters);
         LookupKey key = new LookupKey(table.identity(), List.copyOf(columns), Map.copyOf(conditions), List.copyOf(filters));
@@ -261,7 +290,7 @@ public final class JdbcSamples implements AutoCloseable {
         String predicate = conditions.keySet().stream().map(column -> SqlShape.quote(column) + " = ?")
                 .reduce((a, b) -> a + " AND " + b).orElseThrow();
         List<Map<String, QueryParameter>> result = read(table, columns, " WHERE " + predicate + (extra.isEmpty() ? "" : " AND " + extra),
-                new ArrayList<>(conditions.values()), 2).stream()
+                new ArrayList<>(conditions.values()), true).stream()
                 .map(row -> Collections.unmodifiableMap(new LinkedHashMap<>(row))).toList();
         lookupResults.put(key, result);
         return result;
@@ -285,7 +314,7 @@ public final class JdbcSamples implements AutoCloseable {
 
     /** SELECT 完整读取；探测到超限即失败，绝不把截断/异常当作空集。 */
     private List<Map<String, QueryParameter>> read(Table table, List<String> columns, String suffix,
-                                                  List<QueryParameter> parameters, int limit) throws Exception {
+                                                  List<QueryParameter> parameters, boolean uniqueLookup) throws Exception {
         if (columns.isEmpty()) throw new IllegalArgumentException("没有支持的投影字段");
         for (String name : columns) if (!table.columns.containsKey(name) || table.columns.get(name).type == null) {
             throw new IllegalArgumentException("字段缺失或 JDBC 类型未支持");
@@ -293,12 +322,11 @@ public final class JdbcSamples implements AutoCloseable {
         String projection = columns.stream().map(SqlShape::quote).reduce((a, b) -> a + ", " + b).orElseThrow();
         List<Map<String, QueryParameter>> result = new ArrayList<>();
         try (PreparedStatement statement = prepare("SELECT " + projection + " FROM " + table.sqlName + suffix)) {
-            statement.setMaxRows(limit + 1);
+            if (uniqueLookup) statement.setMaxRows(3);
             bind(statement, parameters);
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    if (result.size() == limit) {
-                        if (parameters.isEmpty()) break; // 表采样为限定前缀，回查不能截断。
+                    if (uniqueLookup && result.size() == 2) {
                         throw new IllegalArgumentException("回查范围超过预期定位");
                     }
                     Map<String, QueryParameter> row = new LinkedHashMap<>();
@@ -315,26 +343,23 @@ public final class JdbcSamples implements AutoCloseable {
                         };
                         QueryParameter parameter = new QueryParameter(type, rows.wasNull() ? null : value);
                         bytes += ParameterCodec.encode(parameter).toString().getBytes(StandardCharsets.UTF_8).length;
-                        if (bytes > config.maxSampleBytes()) throw new GenerationLimit("SAMPLE_BYTES_LIMIT", "采样数据超过体积预算");
                         row.put(name, parameter);
                     }
                     result.add(row);
                 }
             }
-        }
+        } catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
         return List.copyOf(result);
     }
 
-    /** 关联样本来自同一条已分析的只读查询；沿用事务、行数、超时、查询次数和体积预算，按 SQL 缓存固定样本。 */
+    /** 关联样本来自同一条已分析的只读查询；沿用只读事务，按 SQL 缓存固定样本。 */
     RelationalSample relationalRows(QuerySamplingPlan.Read plan) throws Exception {
+        connection();
         if (relationalSamples.containsKey(plan.sql())) return relationalSamples.get(plan.sql());
         List<List<QueryParameter>> result = new ArrayList<>();
-        boolean truncated = false;
         try (PreparedStatement statement = prepare(plan.sql())) {
-            statement.setMaxRows(config.sampleRows() + 1);
             try (ResultSet rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    if (result.size() == config.sampleRows()) { truncated = true; break; }
                     List<QueryParameter> row = new ArrayList<>();
                     for (int i = 0; i < plan.cells().size(); i++) {
                         JDBCType type = plan.cells().get(i).type();
@@ -349,24 +374,24 @@ public final class JdbcSamples implements AutoCloseable {
                         };
                         QueryParameter parameter = new QueryParameter(type, rows.wasNull() ? null : value);
                         bytes += ParameterCodec.encode(parameter).toString().getBytes(StandardCharsets.UTF_8).length;
-                        if (bytes > config.maxSampleBytes()) throw new GenerationLimit("SAMPLE_BYTES_LIMIT", "采样数据超过体积预算");
                         row.add(parameter);
                     }
                     result.add(List.copyOf(row));
                 }
             }
-        }
-        RelationalSample fixed = new RelationalSample(List.copyOf(result), truncated); relationalSamples.put(plan.sql(), fixed); return fixed;
+        } catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
+        RelationalSample fixed = new RelationalSample(List.copyOf(result)); relationalSamples.put(plan.sql(), fixed); return fixed;
     }
 
     /** 在同一源侧只读事务中执行候选最终 SQL，只探测一行；用于有数据优先选择，不读取或保存业务行。 */
     public Map<String, Object> observe(TemplateEngine.Bound bound) {
         String fingerprint = queryKey(bound.sql(), bound.parameters());
-        if (queryObservations.containsKey(fingerprint)) return queryObservations.get(fingerprint);
         Map<String, Object> evidence = new LinkedHashMap<>();
         evidence.put("queryFingerprint", JsonSupport.hash(bound.sql())); evidence.put("inputFingerprint", fingerprint);
         evidence.put("scope", "SOURCE_FINAL_QUERY"); evidence.put("verification", "NOT_EXECUTED"); evidence.put("execution", "NOT_EXECUTED");
         try {
+            connection();
+            if (queryObservations.containsKey(fingerprint)) return queryObservations.get(fingerprint);
             var select = QueryReadSupport.check(bound.sql(), this);
             try (PreparedStatement statement = prepare(bound.sql())) {
                 statement.setMaxRows(1); bind(statement, bound.parameters());
@@ -378,28 +403,31 @@ public final class JdbcSamples implements AutoCloseable {
                         long count = rows.getLong(1);
                         if (!rows.wasNull()) {
                             bytes += Long.BYTES;
-                            if (bytes > config.maxSampleBytes()) throw new GenerationLimit("SAMPLE_BYTES_LIMIT", "采样数据超过体积预算");
                             evidence.put("countValue", Long.toString(count));
                             evidence.put("dataStatus", count == 0 ? "COUNT_ZERO" : "COUNT_NON_ZERO");
                         }
                     }
                 }
             }
-        } catch (GenerationLimit limit) {
-            evidence.put("status", "LIMITED"); evidence.put("limitCode", limit.code()); evidence.put("reason", limit.getMessage());
         } catch (SQLTimeoutException timeout) {
+            rememberConnectionFailure(timeout);
             evidence.put("status", "LIMITED"); evidence.put("limitCode", "QUERY_TIMEOUT_LIMIT");
-            evidence.put("reason", "只读查询达到 queryTimeoutSeconds 超时预算");
+            evidence.put("reason", "只读数据库操作超时");
         } catch (IllegalArgumentException error) {
             evidence.put("status", "NOT_CHECKED"); evidence.put("reason", error.getMessage());
         } catch (Exception error) {
+            if (error instanceof SQLException failure) rememberConnectionFailure(failure);
             evidence.put("status", "FAILED"); evidence.put("execution", "FAILED"); evidence.put("reason", "源侧最终查询执行失败（" + error.getClass().getSimpleName() + "）");
         }
-        Map<String, Object> frozen = Map.copyOf(evidence); queryObservations.put(fingerprint, frozen); return frozen;
+        Map<String, Object> frozen = Map.copyOf(evidence);
+        // 超时和失败证据不能阻断其他定义重新观察相同 SQL；只复用成功结果。
+        if (Set.of("NON_EMPTY", "EMPTY").contains(evidence.get("status"))) queryObservations.put(fingerprint, frozen);
+        return frozen;
     }
 
-    /** 辅助计数仅供确定分页边界，不作为业务查询写入清单；沿用总查询、超时和体积预算。 */
+    /** 辅助计数仅供确定分页边界，不作为业务查询写入清单；复用当前只读事务。 */
     long count(String sql, List<QueryParameter> parameters) throws Exception {
+        connection();
         String key = queryKey(sql, parameters);
         if (queryCounts.containsKey(key)) return queryCounts.get(key);
         long count;
@@ -410,9 +438,8 @@ public final class JdbcSamples implements AutoCloseable {
                 count = rows.getLong(1);
                 if (rows.wasNull() || count < 0 || rows.next()) throw new IllegalArgumentException("分页计数结果无效");
                 bytes += Long.BYTES;
-                if (bytes > config.maxSampleBytes()) throw new GenerationLimit("SAMPLE_BYTES_LIMIT", "采样数据超过体积预算");
             }
-        }
+        } catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
         queryCounts.put(key, count); return count;
     }
 
@@ -420,7 +447,7 @@ public final class JdbcSamples implements AutoCloseable {
         return JsonSupport.hash(sql + "\n" + parameters.stream().map(ParameterCodec::encode).toList());
     }
 
-    /** 字符串逐块读取并受剩余体积预算约束，避免先把超大字段完整载入内存。 */
+    /** 字符串逐块读取；有界采样按当前定义的剩余体积限制，兼容性查询保留完整字段。 */
     private String readString(ResultSet rows, int index) throws Exception {
         try (Reader reader = rows.getCharacterStream(index)) {
             if (reader == null) return null;
@@ -428,9 +455,6 @@ public final class JdbcSamples implements AutoCloseable {
             char[] block = new char[4096];
             int count;
             while ((count = reader.read(block)) != -1) {
-                if ((long) value.length() + count > config.maxSampleBytes() - bytes) {
-                    throw new GenerationLimit("SAMPLE_BYTES_LIMIT", "采样数据超过体积预算");
-                }
                 value.append(block, 0, count);
             }
             return value.toString();
@@ -438,11 +462,19 @@ public final class JdbcSamples implements AutoCloseable {
     }
 
     private PreparedStatement prepare(String sql) throws Exception {
-        if (queries >= config.maxReadQueries()) throw new GenerationLimit("READ_QUERY_LIMIT", "只读查询次数超过预算");
         queries++;
-        PreparedStatement statement = connection().prepareStatement(sql);
-        statement.setQueryTimeout(config.timeoutSeconds());
-        return statement;
+        PreparedStatement statement;
+        try { statement = connection().prepareStatement(sql); }
+        catch (SQLException failure) { rememberConnectionFailure(failure); throw failure; }
+        try {
+            // 单次执行保护独立于生成数量；全部输入仍会进入生成流程。
+            statement.setQueryTimeout(15);
+            return statement;
+        } catch (SQLException failure) {
+            try { statement.close(); } catch (SQLException closeFailure) { failure.addSuppressed(closeFailure); }
+            rememberConnectionFailure(failure);
+            throw failure;
+        }
     }
 
     static void bind(PreparedStatement statement, List<QueryParameter> parameters) throws SQLException {
@@ -456,7 +488,11 @@ public final class JdbcSamples implements AutoCloseable {
     public Map<String, Object> evidence() {
         return Map.of("connected", connection != null, "readQueries", queries, "sampleBytes", bytes,
                 "tableIdentities", tables.values().stream().map(Table::identity).distinct().toList(),
-                "consistency", "REPEATABLE_READ：固定单源只读事务；不证明双侧基线");
+                "consistency", sessions > 1 ? "REPEATABLE_READ：每个会话独立只读事务，跨会话不保证同一快照；不证明双侧基线"
+                        : "REPEATABLE_READ：固定单源只读事务；不证明双侧基线",
+                "sessions", sessions, "reconnections", List.copyOf(reconnections),
+                "budgetScope", "UNLIMITED",
+                "budgetMeaning", "全部定义不限制生成数量、采样行数、读取次数或采样体积；统计为整轮累计");
     }
 
     private String escaped(String name) throws Exception {
@@ -477,7 +513,50 @@ public final class JdbcSamples implements AutoCloseable {
 
     @Override public void close() throws Exception {
         if (connection != null) {
-            try { connection.rollback(); } finally { connection.close(); }
+            Connection closing = connection;
+            connection = null;
+            clearSessionCaches();
+            if (closing.isClosed()) return;
+            SQLException rollbackFailure = null;
+            try { closing.rollback(); }
+            catch (SQLException failure) { rollbackFailure = failure; }
+            try { closing.close(); }
+            catch (SQLException failure) {
+                if (rollbackFailure == null) throw failure;
+                rollbackFailure.addSuppressed(failure);
+            }
+            if (rollbackFailure != null) throw rollbackFailure;
         }
+    }
+
+    /** 失败的只读操作不原地重试；标记断连后由下一次读取建立新事务。 */
+    private void rememberConnectionFailure(SQLException failure) {
+        boolean disconnected = connectionFailure(failure);
+        if (!disconnected && connection != null) {
+            try { disconnected = connection.isClosed(); }
+            catch (SQLException check) { disconnected = connectionFailure(check); }
+        }
+        if (disconnected) discardConnection("READ_CONNECTION_FAILURE");
+    }
+
+    private static boolean connectionFailure(SQLException failure) {
+        for (SQLException current = failure; current != null; current = current.getNextException()) {
+            if (current.getSQLState() != null && current.getSQLState().startsWith("08")) return true;
+        }
+        return false;
+    }
+
+    /** 会话切换清除全部依赖数据库快照的缓存；统计保留整轮累计，避免把旧快照当作新读取。 */
+    private void discardConnection(String reason) {
+        Connection discarded = connection; connection = null; disconnectedReason = reason;
+        clearSessionCaches();
+        if (discarded != null) {
+            try { discarded.close(); } catch (SQLException ignored) { /* 已断开的连接不再承担回滚，原读取失败仍由调用方保留。 */ }
+        }
+    }
+
+    private void clearSessionCaches() {
+        resolvedTables.clear(); tables.clear(); tablesByIdentity.clear(); dmlChecks.clear();
+        samples.clear(); lookupResults.clear(); relationalSamples.clear(); queryObservations.clear(); queryCounts.clear();
     }
 }

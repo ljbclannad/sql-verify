@@ -3,8 +3,8 @@ package com.kairui.tools.sqlgenerate.sampling;
 import com.alibaba.fastjson2.JSONObject;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
+import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 import com.kairui.tools.sqlquery.QueryParameter;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,10 +21,11 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** 本地 H2 验证完整回查的复用、类型与范围隔离，以及失败和预算边界。 */
+/** 本地 H2 验证完整回查的复用、类型与范围隔离，以及失败隔离。 */
 class JdbcSamplesLookupCacheTest {
     @TempDir Path temporary;
     private JSONObject config;
@@ -45,7 +46,7 @@ class JdbcSamplesLookupCacheTest {
         config.put("input", temporary.toString()); config.put("output", temporary.resolve("output").toString());
         config.put("datasource", Map.of("driverClassName", "org.h2.Driver", "jdbcUrl", url,
                 "username", "sa", "passwordFile", password.toString()));
-        config.put("allowedTables", List.of("stock", "other.stock"));
+
     }
 
     private JdbcSamples samples() throws Exception {
@@ -92,16 +93,15 @@ class JdbcSamplesLookupCacheTest {
         }
     }
 
-    @Test void completeEmptyLookupRemainsAvailableWithoutBypassingBudgetForNewInputs() throws Exception {
-        config.put("maxReadQueries", 2); // 表环境检查一次，允许一次实际回查。
+    @Test void completeEmptyLookupIsCachedWhileNewInputsAreRead() throws Exception {
+
         try (JdbcSamples samples = samples()) {
             JdbcSamples.Table table = samples.table("stock");
             var missing = Map.of("ID", id(99));
             assertTrue(samples.lookup(table, List.of("ID"), missing).isEmpty());
             assertTrue(samples.lookup(table, List.of("ID"), missing).isEmpty());
             assertEquals(2, reads(samples));
-            var failure = assertThrows(GenerationLimit.class, () -> samples.lookup(table, List.of("ID"), Map.of("ID", id(1))));
-            assertEquals("READ_QUERY_LIMIT", failure.code());
+            assertFalse(samples.lookup(table, List.of("ID"), Map.of("ID", id(1))).isEmpty());
             assertTrue(samples.lookup(table, List.of("ID"), missing).isEmpty());
         }
     }
@@ -152,7 +152,7 @@ class JdbcSamplesLookupCacheTest {
         }
     }
 
-    @Test void doesNotCacheTruncatedResultsSqlFailuresOrByteBudgetFailures() throws Exception {
+    @Test void failedLookupsAreRetriedAndCompleteValuesAreCached() throws Exception {
         try (JdbcSamples samples = samples()) {
             JdbcSamples.Table table = samples.table("stock"); int initial = reads(samples);
             for (int attempt = 0; attempt < 2; attempt++) {
@@ -161,14 +161,13 @@ class JdbcSamplesLookupCacheTest {
             }
             assertEquals(initial + 4, reads(samples));
         }
-        config.put("maxSampleBytes", 1);
+
         try (JdbcSamples samples = samples()) {
             JdbcSamples.Table table = samples.table("stock"); int initial = reads(samples);
             for (int attempt = 0; attempt < 2; attempt++) {
-                var failure = assertThrows(GenerationLimit.class, () -> samples.lookup(table, List.of("ID"), Map.of("ID", id(1))));
-                assertEquals("SAMPLE_BYTES_LIMIT", failure.code());
+                assertFalse(samples.lookup(table, List.of("ID"), Map.of("ID", id(1))).isEmpty());
             }
-            assertEquals(initial + 2, reads(samples));
+            assertEquals(initial + 1, reads(samples));
         }
     }
 
@@ -181,6 +180,73 @@ class JdbcSamplesLookupCacheTest {
         }
         try (JdbcSamples samples = samples()) {
             assertEquals("新事务值", samples.lookup(samples.table("stock"), List.of("NAME"), Map.of("ID", id(1))).get(0).get("NAME").value());
+        }
+    }
+
+    @Test void cachedRowsDoNotAddReadCounts() throws Exception {
+
+        try (JdbcSamples samples = samples()) {
+            var table = samples.table("stock");
+            var first = samples.lookup(table, List.of("ID"), Map.of("ID", id(1)));
+            assertFalse(samples.lookup(table, List.of("ID"), Map.of("ID", id(2))).isEmpty());
+            assertEquals(2L, samples.lookup(table, List.of("ID"), Map.of("ID", id(2))).get(0).get("ID").value());
+            long chargedBytes = bytes(samples);
+            assertEquals(first, samples.lookup(table, List.of("ID"), Map.of("ID", id(1))));
+            assertEquals(3, reads(samples));
+            assertEquals(chargedBytes, bytes(samples));
+            assertEquals("UNLIMITED", samples.evidence().get("budgetScope"));
+        }
+    }
+
+    @Test void completeStringReadsKeepCumulativeStatistics() throws Exception {
+        try (var connection = DriverManager.getConnection(url, "sa", "fixture"); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE stock SET name='123456789012345678901234567890' WHERE id=6");
+        }
+
+        try (JdbcSamples samples = samples()) {
+            var table = samples.table("stock");
+            samples.lookup(table, List.of("NAME"), Map.of("ID", id(1)));
+            assertFalse(samples.lookup(table, List.of("NAME"), Map.of("ID", id(6))).isEmpty());
+            long initialBytes = bytes(samples);
+            assertEquals("123456789012345678901234567890",
+                    samples.lookup(table, List.of("NAME"), Map.of("ID", id(6))).get(0).get("NAME").value());
+            assertTrue(bytes(samples) > 64);
+            assertEquals(initialBytes, bytes(samples));
+            assertFalse(samples.lookup(table, List.of("NAME"), Map.of("ID", id(2))).isEmpty());
+            assertEquals("乙", samples.lookup(table, List.of("NAME"), Map.of("ID", id(2))).get(0).get("NAME").value());
+        }
+    }
+
+    @Test void limitedFinalObservationCanBeRetriedInNextDefinition() throws Exception {
+
+        try (JdbcSamples samples = samples()) {
+            var first = new TemplateEngine.Bound("SELECT 1", List.of());
+            var second = new TemplateEngine.Bound("SELECT 2", List.of());
+            assertEquals("NON_EMPTY", samples.observe(first).get("status"));
+            assertEquals("NON_EMPTY", samples.observe(second).get("status"));
+            assertEquals("NON_EMPTY", samples.observe(second).get("status"));
+            assertEquals(2, reads(samples));
+        }
+    }
+
+    @Test void queryAndDmlShareCompleteLookupCache() throws Exception {
+        try (var connection = DriverManager.getConnection(url, "sa", "fixture"); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE stock SET name='123456789012345678901234567890' WHERE id=6");
+        }
+
+
+        try (JdbcSamples samples = samples()) {
+            var table = samples.table("stock");
+            assertEquals("甲", samples.lookup(table, List.of("NAME"), Map.of("ID", id(1))).get(0).get("NAME").value());
+            assertEquals("123456789012345678901234567890",
+                    samples.lookup(table, List.of("NAME"), Map.of("ID", id(6))).get(0).get("NAME").value());
+            assertTrue(reads(samples) > 1);
+            assertTrue(bytes(samples) > 1);
+            assertEquals("UNLIMITED", samples.evidence().get("budgetScope"));
+            assertFalse(samples.lookup(table, List.of("NAME"), Map.of("ID", id(2))).isEmpty());
+            assertFalse(samples.lookup(table, List.of("NAME"), Map.of("ID", id(3))).isEmpty());
+            assertEquals("UNLIMITED", samples.evidence().get("budgetScope"));
+            assertEquals("乙", samples.lookup(table, List.of("NAME"), Map.of("ID", id(2))).get(0).get("NAME").value());
         }
     }
 }

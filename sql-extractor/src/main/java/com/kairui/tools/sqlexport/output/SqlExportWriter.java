@@ -86,8 +86,9 @@ public final class SqlExportWriter {
         }
         if (!sql.databaseId.isBlank()) text.append("-- databaseId: ").append(sql.databaseId).append('\n');
         if (sql.tableNameAdaptation != null) text.append("-- 表名适配：").append(JSON.toJSONString(sql.tableNameAdaptation)).append('\n');
-        if (sql.template != null) text.append(sql.tableNameAdaptation == null
-                ? "-- 原始SQL模板（动态标签保留）\n" : "-- 表名适配后的SQL模板（动态标签保留）\n")
+        if (sql.dialectAdaptation != null) text.append("-- 方言适配：").append(JSON.toJSONString(sql.dialectAdaptation)).append('\n');
+        if (sql.template != null) text.append(sql.tableNameAdaptation == null && sql.dialectAdaptation == null
+                ? "-- 原始SQL模板（动态标签保留）\n" : "-- SQL适配后的模板（动态标签保留）\n")
                 .append(comment(sql.template)).append('\n');
         if (!sql.variants.isEmpty()) {
             text.append("SOURCE".equals(sql.wrapperStrategy) ? "-- Wrapper源码场景SQL（保留 ?）：" : "-- XML条件组合SQL（保留 ?）：")

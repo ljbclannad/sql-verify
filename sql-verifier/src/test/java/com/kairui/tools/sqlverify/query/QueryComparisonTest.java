@@ -1,14 +1,11 @@
 package com.kairui.tools.sqlverify.query;
 
-import com.kairui.tools.sqlverify.config.QueryComparisonOptions;
-import com.kairui.tools.sqlverify.config.VerificationConfig;
 
 import com.kairui.tools.sqlquery.QueryCase;
 import com.kairui.tools.sqlverify.jdbc.QueryExecution;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
-import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -16,28 +13,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class QueryComparisonTest {
-    private VerificationConfig config(boolean ordered, boolean stable, boolean empty) {
-        VerificationConfig.DataSource source = new VerificationConfig.DataSource("source", "driver", "url", "user", "secret", 1, 1);
-        return new VerificationConfig(Path.of("queries"), Path.of("output"), 30, 1, 1024, List.of(), source, source, 1,
-                null, List.of(), List.of(), new QueryComparisonOptions(ordered ? Set.of("q") : Set.of(),
-                        stable ? Set.of("q") : Set.of(), empty ? Set.of("q") : Set.of()));
-    }
-
     private QuerySideResult side(List<List<Object>> rows, boolean hasMore) {
         return QuerySideResult.executed(new QueryExecution(QueryExecution.Status.SUCCESS, null,
                 List.of(), rows, hasMore, !hasMore, 0, 0));
     }
 
-    private Map<String, Object> compare(String sql, QuerySideResult source, QuerySideResult target, VerificationConfig config) {
-        return ComparedQuery.compare(1, 1, new QueryCase("q", sql, List.of()), source, target, config)
-                .comparison().toReport();
+    private Map<String, Object> compare(String sql, QuerySideResult source, QuerySideResult target) {
+        return QueryComparison.evaluate(new QueryCase("q", sql, List.of()), source, target).toReport();
     }
 
     @Test void unorderedRowsPreserveDuplicatesAndNumericPrecision() {
@@ -81,32 +69,28 @@ class QueryComparisonTest {
     @Test void defaultBaselineAssumptionDoesNotGateConclusionsButEmptyCoverageStillDoes() {
         QuerySideResult first = side(List.of(List.of(1)), false);
         QuerySideResult second = side(List.of(List.of(2)), false);
-        Map<String, Object> result = compare("SELECT 1", first, second, config(false, false, false));
+        Map<String, Object> result = compare("SELECT 1", first, second);
         assertEquals("DIFFERENT", result.get("status"));
         assertEquals("DIFFERENT", result.get("observedStatus"));
-        assertEquals("MATCH", compare("SELECT 1", first, first, config(false, false, false)).get("status"));
+        assertEquals("MATCH", compare("SELECT 1", first, first).get("status"));
         QuerySideResult empty = side(List.of(), false);
-        assertEquals("INCONCLUSIVE", compare("SELECT 1", empty, empty, config(false, false, false)).get("status"));
-        assertEquals("MATCH", compare("SELECT 1", empty, empty, config(false, false, true)).get("status"));
-        assertEquals("DIFFERENT", compare("SELECT 1", first, first, config(false, false, true)).get("status"));
-        assertEquals("DIFFERENT", compare("SELECT 1", empty, first, config(false, false, false)).get("status"));
+        assertEquals("INCONCLUSIVE", compare("SELECT 1", empty, empty).get("status"));
+        assertEquals("DIFFERENT", compare("SELECT 1", empty, first).get("status"));
     }
 
-    @Test void truncationPagingAndOrderedComparisonRequireConfirmedStableRange() {
+    @Test void truncationAndPagingRemainInconclusiveWithoutStableRangeProof() {
         QuerySideResult prefix = side(List.of(List.of(1)), true);
         QuerySideResult complete = side(List.of(List.of(1)), false);
-        assertEquals("INCONCLUSIVE", compare("SELECT 1 ORDER BY 1", prefix, prefix, config(false, false, false)).get("status"));
-        assertEquals("INCONCLUSIVE", compare("SELECT 1", prefix, prefix, config(false, true, false)).get("status"));
-        Map<String, Object> result = compare("SELECT 1 ORDER BY 1", prefix, prefix, config(false, true, false));
-        assertEquals("MATCH", result.get("status"));
+        Map<String, Object> result = compare("SELECT 1 ORDER BY 1", prefix, prefix);
+        assertEquals("INCONCLUSIVE", result.get("status"));
+        assertEquals("MATCH", result.get("observedStatus"));
         assertEquals("PREFIX", result.get("scope"));
-        assertEquals("INCONCLUSIVE", compare("SELECT 1 ORDER BY 1", prefix, complete, config(false, true, false)).get("status"));
-        assertEquals("INCONCLUSIVE", compare("SELECT 1 ORDER BY 1 LIMIT 1", complete, complete, config(false, false, false)).get("status"));
-        result = compare("SELECT 1 ORDER BY 1 LIMIT 1", complete, complete, config(false, true, false));
+        assertEquals("INCONCLUSIVE", compare("SELECT 1", prefix, prefix).get("status"));
+        assertEquals("UNKNOWN", compare("SELECT 1 ORDER BY 1", prefix, complete).get("scope"));
+        result = compare("SELECT 1 ORDER BY 1 LIMIT 1", complete, complete);
         assertEquals("PAGE", result.get("scope"));
-        assertEquals("MATCH", result.get("status"));
-        assertEquals("INCONCLUSIVE", compare("SELECT 1 ORDER BY 1", complete, complete, config(true, false, false)).get("status"));
-        assertEquals("MATCH", compare("SELECT 1 ORDER BY 1", complete, complete, config(true, true, false)).get("status"));
+        assertEquals("INCONCLUSIVE", result.get("status"));
+        assertEquals("MATCH", compare("SELECT 1 ORDER BY 1", complete, complete).get("status"));
     }
 
     @Test void scopeRecognitionIgnoresCommentsStringsAndInnerOrder() {
@@ -119,14 +103,12 @@ class QueryComparisonTest {
     @Test void failedPartialAndUnsupportedRowsCannotPass() {
         QuerySideResult partial = QuerySideResult.executed(new QueryExecution(QueryExecution.Status.FAILED, null,
                 List.of(), List.of(List.of(1)), false, true, 0, 0));
-        Map<String, Object> result = compare("SELECT 1", partial, partial, config(false, false, false));
+        Map<String, Object> result = compare("SELECT 1", partial, partial);
         assertEquals("INCONCLUSIVE", result.get("status"));
         assertEquals("NOT_EVALUATED", result.get("observedStatus"));
-        assertEquals("INCONCLUSIVE", compare("SELECT 1", QuerySideResult.notExecuted(null), partial,
-                config(false, false, false)).get("status"));
+        assertEquals("INCONCLUSIVE", compare("SELECT 1", QuerySideResult.notExecuted(null), partial).get("status"));
         QuerySideResult unsupported = side(List.of(List.of(new Object())), false);
-        assertEquals("NOT_EVALUATED", compare("SELECT 1", unsupported, unsupported,
-                config(false, false, false)).get("observedStatus"));
+        assertEquals("NOT_EVALUATED", compare("SELECT 1", unsupported, unsupported).get("observedStatus"));
     }
 
     /** 内部类型不进入报告；时间转换不能改变比较输入，SQL NULL 与十进制精度继续保留。 */
@@ -136,7 +118,7 @@ class QueryComparisonTest {
         QuerySideResult side = QuerySideResult.executed(new QueryExecution(QueryExecution.Status.SUCCESS, null,
                 List.of(), List.of(Arrays.asList(timestamp, amount, null)), false, true, 12, 34));
         ComparedQuery query = ComparedQuery.compare(7, 2, new QueryCase("q", "SELECT 1", List.of()),
-                side, side, config(false, false, false));
+                side, side);
 
         assertEquals(0, query.failedSides());
         assertEquals(QueryComparison.Status.MATCH, query.comparison().status());
@@ -166,7 +148,7 @@ class QueryComparisonTest {
         QuerySideResult failed = QuerySideResult.executed(new QueryExecution(QueryExecution.Status.FAILED, error,
                 List.of(), List.of(List.of(1)), false, false, 3, 4));
         ComparedQuery query = ComparedQuery.compare(1, 1, new QueryCase("q", "SELECT 1", List.of()),
-                unavailable, failed, config(false, false, false));
+                unavailable, failed);
 
         assertEquals(Map.of("status", "NOT_EXECUTED", "error", reason), query.report().get("source"));
         assertEquals(Map.of("status", "NOT_EXECUTED"), QuerySideResult.notExecuted(null).toReport());

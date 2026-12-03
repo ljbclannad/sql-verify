@@ -1,5 +1,6 @@
 package com.kairui.tools.sqlgenerate.generation;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
@@ -23,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 仅显式任务运行，使用已有双库配置；固定查询不访问业务表，不执行 DML。 */
 class RealDatabaseVerificationTest {
+    private final InputFixture inputFixture = new InputFixture();
     @Test void generatedConfiguredParametersAndForeachPassExistingRealDatabases() throws Exception {
         Path existingConfig = Path.of(System.getProperty("sqlVerifyConfig"));
         JSONObject existing = JsonSupport.object(JsonSupport.read(existingConfig), "验证器配置");
@@ -68,16 +70,16 @@ class RealDatabaseVerificationTest {
         List<Map<String, Object>> collection = ids.stream()
                 .map(id -> typedValue("BIGINT", id == null ? null : id.toString())).toList();
         Path generatorConfig = run.resolve("generator.json");
-        JsonSupport.write(generatorConfig, Map.of("input", "export", "output", "generated",
-                "xmlResources", List.of(Map.of("path", "Mapper.xml", "sha256", JsonSupport.hash(Files.readString(mapper))),
-                        Map.of("path", "Parts.xml", "sha256", JsonSupport.hash(Files.readString(fragments)))),
-                "statements", Map.of("fixture.real.echo", Map.of("scenarios", List.of(Map.of("expand", false, "values", values))),
-                        "fixture.real.ids", Map.of("scenarios", List.of(Map.of("expand", false, "values", Map.of("ids", collection)))))));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(generatorConfig));
+        inputFixture.xmlResources(List.of(Map.of("path", mapper.toString(), "sha256", JsonSupport.hash(Files.readString(mapper))),
+                Map.of("path", fragments.toString(), "sha256", JsonSupport.hash(Files.readString(fragments)))));
+        inputFixture.generation(Map.of("fixture.real.echo", Map.of("scenarios", List.of(Map.of("expand", false, "values", values))),
+                "fixture.real.ids", Map.of("scenarios", List.of(Map.of("expand", false, "values", Map.of("ids", collection))))));
+        JsonSupport.write(generatorConfig, Map.of("input", "export", "output", "generated"));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorConfig)));
         assertEquals(0, generated.exitCode()); assertEquals(2, generated.queries()); assertEquals(0, generated.dmlCases());
-        assertTrue(Files.readString(generated.directory().resolve("coverage.json")).contains("ORIGINAL_TEMPLATE"));
+        assertTrue(JSONObject.parseObject(new JSONObject(generated.evidence()).toJSONString()).toJSONString().contains("ORIGINAL_TEMPLATE"));
         // 此测试只能执行自建的常量与固定参数查询，防止后续夹具改动扩大到业务表。
-        var queries = new QueryManifestReader().read(generated.directory().resolve("queries.json"));
+        var queries = new QueryManifestReader().read(generated.directory().resolve("querys.json"));
         for (var query : queries.queries()) {
             SqlShape.Shape shape = SqlShape.analyze(query.sql());
             assertEquals("SELECT", shape.operation()); assertEquals("", shape.table());
@@ -85,9 +87,8 @@ class RealDatabaseVerificationTest {
         }
 
         Path verifyConfig = run.resolve("verification.json");
-        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("queries.json").toString(),
-                "output", run.resolve("verification").toString(), "datasources", datasources,
-                "rows", 30, "concurrency", 16, "queryTimeoutSeconds", 15, "maxResultBytes", 524288)); // 仅固定输入，无业务表基线声明。
+        JsonSupport.write(verifyConfig, Map.of("queries", generated.directory().resolve("querys.json").toString(),
+                "output", run.resolve("verification").toString(), "datasources", datasources)); // 仅固定输入，无业务表基线声明。
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         Path log = run.resolve("verifier-process.log");
         Process process = new ProcessBuilder(java.toString(), "-cp", System.getProperty("sqlVerifierLib") + File.separator + "*",

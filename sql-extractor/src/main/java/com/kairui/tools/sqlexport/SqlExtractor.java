@@ -444,6 +444,7 @@ public final class SqlExtractor {
                 Object parameters = parameters(values, configuration, mappers, statement);
                 var bound = statement.getBoundSql(parameters);
                 sql.parameterizedSql = bound.getSql();
+                sql.parameterPaths = bound.getParameterMappings().stream().map(mapping -> mapping.getProperty()).toList();
                 sql.sql = renderer.render(configuration, bound);
             }
             if (sql.sql.isBlank())
@@ -471,6 +472,7 @@ public final class SqlExtractor {
                 throw new IllegalArgumentException("未生成有效的 XML 条件组合");
             sql.parameterizedSql = result.variants().get(0).parameterizedSql();
             sql.sql = result.variants().get(0).sql();
+            sql.parameterPaths = result.variants().get(0).parameterPaths();
         }
 
         /** 记录未解析定义，再检查求值后暴露的排除范围、适配表名及保留字；失败保留跳过原因。 */

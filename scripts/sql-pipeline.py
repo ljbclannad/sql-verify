@@ -51,13 +51,6 @@ def normalize_paths(config, base, keys):
             raise PipelineError("数据源配置必须为对象")
         if "passwordFile" in source:
             source["passwordFile"] = str(resolve(base, source["passwordFile"], "passwordFile"))
-    if "xmlResources" in result:
-        if not isinstance(result["xmlResources"], list):
-            raise PipelineError("xmlResources 必须为数组")
-        for resource in result["xmlResources"]:
-            if not isinstance(resource, dict):
-                raise PipelineError("XML 资源必须为对象")
-            resource["path"] = str(resolve(base, resource.get("path"), "xmlResources.path"))
     if "classpath" in result:
         if not isinstance(result["classpath"], list):
             raise PipelineError("classpath 必须为数组")
@@ -103,6 +96,15 @@ def load_request(path, root):
             raise PipelineError("查询验证配置不能指定 dmlCases")
         if key == "dmlVerificationConfig" and "queries" in template:
             raise PipelineError("DML 验证配置不能指定 queries")
+        component_keys = {
+            "generatorConfig": {"input", "output", "datasource"},
+            "queryVerificationConfig": {"queries", "output", "datasources"},
+            "dmlVerificationConfig": {"dmlCases", "output", "datasources"},
+        }
+        if key == "queryVerificationConfig" and template.get("mode") == "single":
+            component_keys[key] = {"mode", "queries", "output", "datasource"}
+        if key in component_keys and set(template) - component_keys[key]:
+            raise PipelineError(key + " 包含已移除或未知的配置字段")
         templates[key] = template
     drivers = request.get("driverClasspath", [])
     if not isinstance(drivers, list):
@@ -115,7 +117,7 @@ def load_request(path, root):
 
 
 def run_pipeline(config_path, offline=False, execute=subprocess.run, root=None):
-    """逐阶段启动独立进程；失败立即停止，PARTIAL 可显式继续且最终退出码仍为 2。"""
+    """逐阶段启动独立进程；查询全量巡检，PARTIAL 仅按策略阻止 DML，最终仍返回 2。"""
     root = Path(root or Path(__file__).resolve().parent.parent).resolve()
     config_path = Path(config_path).resolve()
     templates, output, policy, drivers = load_request(config_path, root)
@@ -180,36 +182,50 @@ def run_pipeline(config_path, offline=False, execute=subprocess.run, root=None):
                                                "com.kairui.tools.sqlgenerate.GeneratorMain") + ["--config", generation_file], generator)
         if code not in (0, 2):
             raise PipelineError("清单生成失败，后续验证未运行")
-        generated = one_result(directory / "generation", "coverage.json")
-        coverage = read_object(generated / "coverage.json")
-        if not (generated / "READY").is_file() or coverage.get("status") != ("COMPLETE" if code == 0 else "PARTIAL"):
-            raise PipelineError("清单生成状态与交付标记不一致，后续验证未运行")
-        counts = {}
-        for kind, filename, key, count_key in (("query", "queries.json", "queries", "queryCount"),
-                                                ("dml", "dml-cases.json", "cases", "dmlCaseCount")):
-            manifest = read_object(generated / filename).get(key)
-            if not isinstance(manifest, list) or len(manifest) != coverage.get(count_key):
-                raise PipelineError("生成清单与覆盖报告数量不一致")
-            counts[kind] = len(manifest)
-        summary.update(generation=coverage["status"], counts=counts)
+        generated = one_result(directory / "generation", "querys.json")
+        query_manifest = read_object(generated / "querys.json")
+        dml_manifest = read_object(generated / "dml-case.json")
+        queries, cases = query_manifest.get("queries"), dml_manifest.get("cases")
+        generation_issues = query_manifest.get("generationIssues", [])
+        if not isinstance(queries, list) or not isinstance(cases, list) or not isinstance(generation_issues, list):
+            raise PipelineError("生成清单必须包含有效的 queries、cases 和 generationIssues 数组")
+        error_file = generated / "error.json"
+        errors = read_object(error_file) if error_file.exists() else None
+        if code == 2:
+            if (errors is None or errors.get("status") != "PARTIAL"
+                    or not isinstance(errors.get("errors"), list) or not errors["errors"]
+                    or errors.get("queryCount") != len(queries) or errors.get("dmlCaseCount") != len(cases)):
+                raise PipelineError("生成失败说明与清单或退出码不一致")
+        elif errors is not None or generation_issues:
+            raise PipelineError("生成成功却包含失败说明或生成缺口")
+        counts = {"query": len(queries), "dml": len(cases), "generationIssues": len(generation_issues)}
+        summary.update(generation="COMPLETE" if code == 0 else "PARTIAL", counts=counts,
+                       generationIssues=generation_issues)
         summary["artifacts"]["generation"] = str(generated)
-        summary["artifacts"]["coverage"] = str(generated / "coverage.json")
+        if errors is not None:
+            summary["artifacts"]["generationErrors"] = str(error_file)
+            summary["generationErrors"] = errors["errors"]
         snapshot()
-        if code == 2 and policy == "stop":
-            print("生成结果为 PARTIAL，已暂停验证；请查看 coverage.json。确认接受缺口后可独立验证冻结清单，"
-                  "或设置 partialPolicy=continue 重新运行。", flush=True)
+        if code == 2 and policy == "stop" and "queryVerificationConfig" not in templates:
+            print("生成结果为 PARTIAL，已暂停 DML 验证；请查看 error.json。", flush=True)
             summary.update(status="STOPPED_PARTIAL", exitCode=2)
             return 2
 
         completed = 0
+        not_passed = False
         for kind, config_key, input_key, filename in (
-                ("query", "queryVerificationConfig", "queries", "queries.json"),
-                ("dml", "dmlVerificationConfig", "dmlCases", "dml-cases.json")):
+                ("query", "queryVerificationConfig", "queries", "querys.json"),
+                ("dml", "dmlVerificationConfig", "dmlCases", "dml-case.json")):
             if config_key not in templates:
                 continue
-            if counts[kind] == 0:
+            if counts[kind] == 0 and not (kind == "query" and generation_issues):
                 summary["stages"][kind + "验证"] = {"status": "SKIPPED_EMPTY"}
                 continue
+            if kind == "dml" and code == 2 and policy == "stop":
+                print("查询巡检已处理；生成结果为 PARTIAL，按 stop 策略暂停 DML 验证。", flush=True)
+                summary["stages"]["dml验证"] = {"status": "STOPPED_PARTIAL"}
+                summary.update(status="STOPPED_PARTIAL", exitCode=2)
+                return 2
             verification = templates[config_key]
             verification.update({input_key: str(generated / filename), "output": str(directory / (kind + "-verification"))})
             verification_file = config_dir / (kind + "-verification.json")
@@ -220,15 +236,22 @@ def run_pipeline(config_path, offline=False, execute=subprocess.run, root=None):
             if verify_code not in (0, 2):
                 raise PipelineError(kind + " 验证运行失败，后续批次未运行")
             report = one_result(directory / (kind + "-verification"), "verification.json") / "verification.json"
+            csv_report = report.with_suffix(".csv")
+            if not csv_report.is_file():
+                raise PipelineError("本轮验证缺少 CSV 报告")
             summary["artifacts"][kind + "Report"] = str(report)
+            summary["artifacts"][kind + "Csv"] = str(csv_report)
             completed += 1
-            if verify_code == 2:
-                summary.update(status="VERIFICATION_NOT_PASSED", verification="NOT_PASSED", exitCode=2)
-                return 2
+            # 单条 SQL 失败不阻止另一个独立批次；运行故障仍在前面立即停止。
+            not_passed = not_passed or verify_code == 2
+            summary["verification"] = "NOT_PASSED" if not_passed else "PASSED"
         if completed == 0:
             summary.update(status="NO_VERIFICATION_CASES", exitCode=2)
             return 2
-        # 缺口清单即使全部比较通过，也不能使整条流水线成为完整成功。
+        if not_passed:
+            summary.update(status="VERIFICATION_NOT_PASSED", verification="NOT_PASSED", exitCode=2)
+            return 2
+        # 有效查询即使两侧执行成功，也不能掩盖生成缺口。
         summary.update(status="PARTIAL_VERIFIED" if code == 2 else "COMPLETE", verification="PASSED",
                        exitCode=2 if code == 2 else 0)
         return summary["exitCode"]

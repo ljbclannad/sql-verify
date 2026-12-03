@@ -32,7 +32,7 @@ public final class VerificationConcurrencyScaleFixture {
             writer.write("\n]}");
         }
         VerificationConfig config = new VerificationConfig(manifest, directory.resolve("scale-output"), 1, 10,
-                8192, List.of(),
+                8192,
                 new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:scale-source", "sa", "source-secret", 1000, 5000),
                 new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:scale-target", "sa", "target-secret", 1000, 5000), 4);
         VerificationRun.Result result = new VerificationRun().run(config, new QueryManifestReader().read(manifest));
@@ -43,8 +43,8 @@ public final class VerificationConcurrencyScaleFixture {
         Set<Integer> workers = new HashSet<>();
         String payload = "z".repeat(4096);
         int count = 0;
-        try (BufferedReader journal = Files.newBufferedReader(result.report().resolveSibling("queries.jsonl"));
-             BufferedReader finalReport = Files.newBufferedReader(result.report())) {
+        require(!Files.exists(result.report().resolveSibling(".queries.jsonl.tmp")), "临时日志未清理");
+        try (BufferedReader finalReport = Files.newBufferedReader(result.report())) {
             String line;
             boolean readingQueries = false;
             while ((line = finalReport.readLine()) != null) {
@@ -52,9 +52,8 @@ public final class VerificationConcurrencyScaleFixture {
                     if ("\"queries\":[".equals(line)) readingQueries = true;
                     continue;
                 }
-                if ("]}".equals(line)) break;
+                if (line.startsWith("]")) break;
                 String record = line.endsWith(",") ? line.substring(0, line.length() - 1) : line;
-                require(record.equals(journal.readLine()), "JSONL 与最终报告顺序或内容不一致");
                 JSONObject query = JSON.parseObject(record);
                 int index = Integer.parseInt(query.getString("id").substring(1));
                 require(index >= 0 && index < total && !observed.get(index), "重复或未知查询 ID");
@@ -72,7 +71,6 @@ public final class VerificationConcurrencyScaleFixture {
                 count++;
             }
             require(readingQueries, "最终报告缺少 queries 数组");
-            require(journal.readLine() == null, "JSONL 出现多余记录");
         }
         require(count == total && observed.cardinality() == total, "结果总数不足");
         require(workers.size() == 4, "未使用预期并发线程");

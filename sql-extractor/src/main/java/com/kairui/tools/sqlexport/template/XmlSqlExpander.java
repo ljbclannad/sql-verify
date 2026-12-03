@@ -2,6 +2,7 @@ package com.kairui.tools.sqlexport.template;
 
 import com.kairui.tools.sqlexport.parameter.SampleValueFactory;
 import com.kairui.tools.sqlexport.parameter.SqlSampleRenderer;
+import com.kairui.tools.sqlquery.EmptyConjunction;
 
 import cn.hutool.core.util.StrUtil;
 import org.apache.ibatis.mapping.MappedStatement;
@@ -21,6 +22,7 @@ import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -60,7 +62,14 @@ public final class XmlSqlExpander {
     private static final Set<String> OPERATORS = Set.of("ASTAnd", "ASTOr", "ASTNot", "ASTEq", "ASTNotEq", "ASTLess", "ASTLessEq", "ASTGreater", "ASTGreaterEq");
 
     /** 同一个条件结构的 SQL；两个字段均保留问号，沿用原结构，参数取值不同但结构相同只保留一份。 */
-    public record Variant(String parameterizedSql, String sql) {
+    public record Variant(String parameterizedSql, String sql, List<String> parameterPaths) {
+        public Variant(String parameterizedSql, String sql) {
+            this(parameterizedSql, sql, List.of());
+        }
+
+        public Variant {
+            parameterPaths = List.copyOf(parameterPaths);
+        }
     }
 
     /** complete 表示本次有限候选域内没有产生警告，不代表穷尽所有业务参数或任意 OGNL 表达式。 */
@@ -128,6 +137,7 @@ public final class XmlSqlExpander {
         private final int maxCombinations;
         private final long maxAttempts;
         private final Map<String, Variant> variants = new LinkedHashMap<>();
+        private final Set<String> visited = new LinkedHashSet<>();
         private final SqlSampleRenderer renderer = new SqlSampleRenderer();
         private long attempts;
 
@@ -143,40 +153,80 @@ public final class XmlSqlExpander {
             this.maxAttempts = Math.max(1024L, Math.min(65536L, (long) maxCombinations * 32));
         }
 
-        /** 枚举候选值的笛卡尔积；参数域过大时先尝试各参数单独变化，随后按求值额度截断。 */
+        /**
+         * 先探索非空集合的可达结构，再覆盖空/null 集合边界；不改写任何实际生成的非法分支。
+         * 两轮共用组合及求值上限，重复参数组合只求值一次；截断时明确保留边界未完成提示。
+         */
         private void enumerate() {
+            List<List<Integer>> all = new ArrayList<>();
+            List<List<Integer>> preferred = new ArrayList<>();
+            boolean hasBoundaries = false;
+            for (List<Object> values : candidates) {
+                List<Integer> indexes = new ArrayList<>();
+                List<Integer> nonEmpty = new ArrayList<>();
+                boolean collection = values.stream().anyMatch(value -> value instanceof Collection<?>
+                        || value != null && value.getClass().isArray());
+                for (int i = 0; i < values.size(); i++) {
+                    indexes.add(i);
+                    Object value = values.get(i);
+                    if (!collection || value != null
+                            && (!(value instanceof Collection<?> items) || !items.isEmpty())
+                            && (!value.getClass().isArray() || Array.getLength(value) > 0)) nonEmpty.add(i);
+                }
+                all.add(indexes);
+                preferred.add(nonEmpty.isEmpty() ? indexes : nonEmpty);
+                hasBoundaries |= nonEmpty.size() < indexes.size() && !nonEmpty.isEmpty();
+            }
+            if (hasBoundaries && !enumerate(preferred)) {
+                plan.warnings.add("非空集合优先探索已达到上限，集合边界组合尚未完整展开，完整条件仍保留在 template");
+                return;
+            }
+            if (!enumerate(all) && hasBoundaries) {
+                plan.warnings.add("集合边界组合尚未完整展开，完整条件仍保留在 template");
+            }
+        }
+
+        /** 枚举指定候选子域；参数域过大时先尝试各参数单独变化，避免只展开末尾参数。 */
+        private boolean enumerate(List<List<Integer>> choices) {
             int[] indexes = new int[domains.size()];
             // 大型参数域先尝试各参数单独变化，避免截断只看见最后几个参数的变化。
-            if (product() > maxAttempts) {
-                attempt(indexes);
+            if (product(choices) > maxAttempts) {
+                if (!attempt(indexes, choices)) return false;
                 for (int field = 0; field < indexes.length; field++) {
-                    for (int value = 1; value < candidates.get(field).size(); value++) {
+                    for (int value = 1; value < choices.get(field).size(); value++) {
                         indexes[field] = value;
-                        if (!attempt(indexes)) return;
+                        if (!attempt(indexes, choices)) return false;
                     }
                     indexes[field] = 0;
                 }
             }
             boolean more;
             do {
-                if (!attempt(indexes)) return;
-                more = increment(indexes);
+                if (!attempt(indexes, choices)) return false;
+                more = increment(indexes, choices);
             } while (more);
+            return true;
+        }
+
+        private boolean attempt(int[] indexes, List<List<Integer>> choices) {
+            int[] selected = new int[indexes.length];
+            for (int i = 0; i < indexes.length; i++) selected[i] = choices.get(i).get(indexes[i]);
+            return attempt(selected);
         }
 
         /** 估算候选组合数，超过求值额度即返回上限加一，避免完整乘积溢出。 */
-        private long product() {
+        private long product(List<List<Integer>> choices) {
             long size = 1;
-            for (List<Object> values : candidates) {
+            for (List<Integer> values : choices) {
                 if (size > maxAttempts / values.size()) return maxAttempts + 1;
                 size *= values.size();
             }
             return size;
         }
 
-        private boolean increment(int[] indexes) {
+        private boolean increment(int[] indexes, List<List<Integer>> choices) {
             for (int i = indexes.length - 1; i >= 0; i--) {
-                if (++indexes[i] < candidates.get(i).size()) return true;
+                if (++indexes[i] < choices.get(i).size()) return true;
                 indexes[i] = 0;
             }
             return false;
@@ -187,6 +237,7 @@ public final class XmlSqlExpander {
          * 父参数为空或集合为空时跳过其子路径；单次失败记录警告后继续，达到安全上限则停止。
          */
         private boolean attempt(int[] indexes) {
+            if (!visited.add(Arrays.toString(indexes))) return true;
             if (attempts++ >= maxAttempts) {
                 plan.warnings.add("参数候选超过安全求值上限 " + maxAttempts + "，未展开完，完整条件仍保留在 template");
                 return false;
@@ -205,15 +256,18 @@ public final class XmlSqlExpander {
                 }
                 var bound = statement.getBoundSql(parameter);
                 if (StrUtil.isBlank(bound.getSql())) throw new IllegalArgumentException("条件组合生成了空 SQL");
-                // 按参数 SQL 的结构去重，不为同一条件结构输出大量仅取值不同的 SQL。
-                String key = bound.getSql().strip();
+                // 空分组来自动态条件未命中。清理后的 SQL 用于去重和后续生成。
+                String sql = EmptyConjunction.remove(bound.getSql());
+                if (!sql.equals(bound.getSql())) plan.warnings.add("动态 WHERE 拼出了空 AND ()，已跳过空条件");
+                String key = sql.strip();
                 if (!variants.containsKey(key)) {
-                    String sql = renderer.render(configuration, bound);
+                    renderer.render(configuration, bound);
                     if (variants.size() == maxCombinations) {
                         plan.warnings.add("不同 SQL 组合超过上限 " + maxCombinations + "，未展开完，完整条件仍保留在 template");
                         return false;
                     }
-                    variants.put(key, new Variant(bound.getSql(), sql));
+                    variants.put(key, new Variant(sql, sql,
+                            bound.getParameterMappings().stream().map(mapping -> mapping.getProperty()).toList()));
                 }
             } catch (Exception | LinkageError e) {
                 plan.warnings.add("部分条件组合无法生成参数化 SQL：" + e.getClass().getSimpleName() + ": " + e.getMessage());

@@ -77,6 +77,6 @@ public final class XmlCoverage {
             nodes.add(Map.of("path", control.path(), "kind", control.kind(), "expression", control.expression(), "outcomes", values));
         }
         return Map.of("attempts", attempts, "controls", nodes, "verification", "NOT_EXECUTED",
-                "unobservedMeaning", "有限输入或预算内未观察；未证明逻辑不可达，不声明条件穷尽");
+                "unobservedMeaning", "有限输入内未观察；未证明逻辑不可达，不声明条件穷尽");
     }
 }

@@ -1,5 +1,6 @@
 package com.kairui.tools.sqlgenerate.template;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.generation.ManifestGeneration;
 import com.kairui.tools.sqlgenerate.input.ExtractionCatalog;
@@ -22,7 +23,53 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 
 class XmlScenariosTest {
+    @Test
+    void replayDropsEmptyAndAndKeepsOtherParameters() throws Exception {
+        var plan = plan("""
+                <select>SELECT id FROM t WHERE enabled = #{enabled}
+                    <if test="ids != null and ids.size() &gt; 0">
+                        AND <foreach collection="ids" item="item" open="(" close=")" separator="OR">
+                            <if test="item == 1">kind = 1</if>
+                        </foreach>
+                    </if>
+                    AND owner = #{owner} ORDER BY id
+                </select>
+                """);
+        var binder = new TemplateEngine.Binder(plan);
+        var values = new LinkedHashMap<String, Object>(Map.of(
+                "enabled", value(JDBCType.INTEGER, 1), "owner", value(JDBCType.INTEGER, 7)));
+        values.put("ids", List.of(value(JDBCType.INTEGER, 5)));
+        var bound = binder.bind(values);
+        assertEquals("SELECT id FROM t WHERE enabled = ? AND owner = ? ORDER BY id",
+                bound.sql().replaceAll("\\s+", " ").strip());
+        assertEquals(List.of("enabled", "owner"), bound.parameterPaths());
+        assertEquals(List.of(1, 7), bound.parameters().stream().map(parameter -> parameter.value()).toList());
+
+        values.put("ids", List.of(value(JDBCType.INTEGER, 1)));
+        assertTrue(binder.bind(values).sql().contains("kind = 1"));
+    }
+    private final InputFixture inputFixture = new InputFixture();
     @TempDir Path directory;
+
+    @Test void reusableBinderKeepsParametersBranchesCollectionsAndFailureEventsIndependent() throws Exception {
+        var plan = plan("<select>SELECT #{key}<if test=\"ids != null\"> WHERE id IN "
+                + "<foreach collection=\"ids\" item=\"item\" open=\"(\" close=\")\" separator=\",\">#{item}</foreach></if></select>");
+        var binder = new TemplateEngine.Binder(plan);
+        for (int index = 0; index < 1000; index++) {
+            var key = index % 2 == 0 ? value(JDBCType.INTEGER, index) : value(JDBCType.VARCHAR, "value" + index);
+            var ids = index % 2 == 0 ? List.of(value(JDBCType.INTEGER, 1)) : List.of(value(JDBCType.INTEGER, 2), value(JDBCType.INTEGER, 3));
+            var bound = binder.bind(Map.of("key", key, "ids", ids));
+            assertEquals(key, bound.parameters().get(0));
+            assertEquals(ids, bound.parameters().subList(1, bound.parameters().size()));
+            assertTrue(bound.events().stream().anyMatch(event -> event.outcome().equals("ITERATION") && event.count() == ids.size()));
+            var empty = assertThrows(TemplateEngine.EvaluationFailure.class, () -> binder.bind(Map.of("key", key, "ids", List.of())));
+            assertTrue(empty.events().isEmpty(), "前一次成功事件不能泄漏到尚未求值的失败输入");
+            var absent = binder.bind(Map.of("key", key, "ids", value(JDBCType.INTEGER, null)));
+            assertEquals(List.of(key), absent.parameters());
+            assertTrue(absent.events().stream().anyMatch(event -> event.outcome().equals("FALSE") && event.count() == 1));
+            assertFalse(absent.events().stream().anyMatch(event -> event.outcome().equals("ITERATION")));
+        }
+    }
 
     @Test void infersParametersFromQuotedKeywordColumnsAndPreservesQuotesWhenBinding() throws Exception {
         var plan = plan("""
@@ -109,9 +156,9 @@ class XmlScenariosTest {
         JSONObject config = fixture(CHOOSE);
         var baseline = values(); var empty = new LinkedHashMap<>(baseline); empty.put("userIdList", List.of());
         var nullable = new LinkedHashMap<>(baseline); nullable.put("userIdList", value(JDBCType.VARCHAR, null));
-        config.put("statements", Map.of("demo.find", Map.of("scenarios", List.of(scenario("base", baseline), scenario("empty", empty), scenario("null", nullable)))));
+        inputFixture.generation(Map.of("demo.find", Map.of("scenarios", List.of(scenario("base", baseline), scenario("empty", empty), scenario("null", nullable)))));
         var result = run(config); assertEquals(2, result.exitCode()); assertEquals(2, result.queries());
-        JSONObject report = JsonSupport.object(JsonSupport.read(result.directory().resolve("coverage.json")), "覆盖");
+        JSONObject report = JsonSupport.object(JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()), "覆盖");
         var controls = report.getJSONObject("xmlCoverage").getJSONObject("demo.find").getJSONArray("controls");
         JSONObject foreach = controls.stream().map(x -> JsonSupport.object(x, "节点")).filter(x -> x.getString("kind").equals("FOREACH")).findFirst().orElseThrow();
         JSONObject rejected = outcome(foreach, "EMPTY"); assertEquals(0, rejected.getIntValue("evaluated")); assertEquals(0, rejected.getIntValue("exported"));
@@ -160,25 +207,25 @@ class XmlScenariosTest {
         JSONObject config = fixture("<select>SELECT #{id} AS id <if test=\"!test and role != 'sa'\">WHERE #{id} IS NOT NULL</if></select>");
         var first = Map.<String, Object>of("id", value(JDBCType.BIGINT, 42L), "role", value(JDBCType.VARCHAR, "sa"), "test", value(JDBCType.BOOLEAN, false));
         var second = new LinkedHashMap<>(first); second.put("test", value(JDBCType.BOOLEAN, true));
-        config.put("statements", Map.of("demo.find", Map.of("parameterTypes", Map.of("id", "BIGINT", "role", "VARCHAR", "test", "BOOLEAN"),
+        inputFixture.generation(Map.of("demo.find", Map.of("parameterTypes", Map.of("id", "BIGINT", "role", "VARCHAR", "test", "BOOLEAN"),
                 "scenarios", List.of(scenario("doctor", Map.of("id", value(JDBCType.BIGINT, 42L), "role", value(JDBCType.VARCHAR, "doctor"), "test", value(JDBCType.BOOLEAN, false))), scenario("sa-false", first), scenario("sa-true", second)))));
         var result = run(config); assertEquals(0, result.exitCode()); assertEquals(2, result.queries());
-        JSONObject report = JsonSupport.object(JsonSupport.read(result.directory().resolve("coverage.json")), "覆盖");
+        JSONObject report = JsonSupport.object(JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()), "覆盖");
         assertEquals(3, report.getJSONArray("entries").stream().mapToInt(entry -> JsonSupport.object(entry, "用例").getJSONArray("sources").size()).sum());
-        String text = Files.readString(result.directory().resolve("coverage.json"));
+        String text = JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()).toJSONString();
         assertTrue(text.contains("doctor")); assertTrue(text.contains("sa-false")); assertTrue(text.contains("sa-true"));
         assertFalse(text.contains("DOMAIN_LIMIT"));
         var repeated = run(config);
-        assertEquals(Files.readString(result.directory().resolve("queries.json")), Files.readString(repeated.directory().resolve("queries.json")));
+        assertEquals(Files.readString(result.directory().resolve("querys.json")), Files.readString(repeated.directory().resolve("querys.json")));
     }
 
-    @Test void budgetLeavesUntouchedBranchesUnobservedAndDoesNotLeakFailureEvents() throws Exception {
-        JSONObject config = fixture(CHOOSE); config.put("maxCandidateAttempts", 1);
+    @Test void explicitBranchesDoNotLeakFailureEvents() throws Exception {
+        JSONObject config = fixture(CHOOSE);
         var values = values(); var second = new LinkedHashMap<>(values); second.put("role", value(JDBCType.VARCHAR, "sa"));
         second.put("dto.notOrgCode", value(JDBCType.INTEGER, 1));
-        config.put("statements", Map.of("demo.find", Map.of("scenarios", List.of(scenario("base", values), scenario("second", second)))));
-        var result = run(config); assertEquals(1, result.queries()); assertEquals(0, result.exitCode());
-        String report = Files.readString(result.directory().resolve("coverage.json")); assertTrue(report.contains("ATTEMPT_LIMIT")); assertTrue(report.contains("NOT_OBSERVED"));
+        inputFixture.generation(Map.of("demo.find", Map.of("scenarios", List.of(scenario("base", values), scenario("second", second)))));
+        var result = run(config); assertEquals(2, result.queries()); assertEquals(0, result.exitCode());
+        String report = JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()).toJSONString(); assertFalse(report.contains("ATTEMPT_LIMIT")); assertTrue(report.contains("NOT_OBSERVED"));
         var loop = plan("<select>SELECT 1 WHERE 1 IN <foreach collection=\"ids\" item=\"x\" open=\"(\" close=\")\">#{x}</foreach></select>");
         var error = assertThrows(TemplateEngine.EvaluationFailure.class, () -> TemplateEngine.bind(loop, Map.of("ids", value(JDBCType.VARCHAR, null))));
         assertTrue(error.events().stream().anyMatch(e -> e.outcome().equals("NULL")));
@@ -187,10 +234,10 @@ class XmlScenariosTest {
 
     @Test void validatesNamedSceneAndExpansionSwitchBeforeExecution() throws Exception {
         JSONObject config = fixture("<select>SELECT #{id}</select>"); var scene = new JSONObject(scenario("same", values()));
-        config.put("statements", Map.of("demo.find", Map.of("scenarios", List.of(scene, scene))));
-        assertThrows(IllegalArgumentException.class, () -> read(config));
-        scene.put("expand", "false"); config.put("statements", Map.of("demo.find", Map.of("scenarios", List.of(scene))));
-        assertThrows(IllegalArgumentException.class, () -> read(config)); assertFalse(Files.exists(directory.resolve("output")));
+        inputFixture.generation(Map.of("demo.find", Map.of("scenarios", List.of(scene, scene))));
+        assertEquals(2, new ManifestGeneration().run(read(config)).exitCode());
+        scene.put("expand", "false"); inputFixture.generation(Map.of("demo.find", Map.of("scenarios", List.of(scene))));
+        assertEquals(2, new ManifestGeneration().run(read(config)).exitCode());
     }
 
     @Test void nativeTrimSetAndBooleanTruthinessStayUnchanged() throws Exception {
@@ -206,8 +253,8 @@ class XmlScenariosTest {
 
     @Test void automaticDomainsPrioritizeSingleChangesAndDoNotFabricateDtoParents() throws Exception {
         var plan = plan(CHOOSE); var baseline = values();
-        var expansion = TemplateEngine.expand(plan, baseline, 64);
-        assertTrue(expansion.truncated()); assertEquals(baseline, expansion.scenarios().get(0));
+        var expansion = TemplateEngine.expand(plan, baseline);
+        assertEquals(baseline, expansion.scenarios().get(0));
         assertTrue(expansion.scenarios().stream().anyMatch(scene -> ((QueryParameter) scene.get("role")).value() != null
                 && ((QueryParameter) scene.get("role")).value().equals("sa")));
         assertTrue(expansion.scenarios().stream().noneMatch(scene -> scene.containsKey("dto")));
@@ -223,12 +270,12 @@ class XmlScenariosTest {
     @Test void automaticParameterRootAliasesKeepActualCollectionAndScalarValues() throws Exception {
         var alias = plan("<select>SELECT #{_parameter.id} <if test=\"_parameter.ids != null\">WHERE #{_parameter.id} IN <foreach collection=\"_parameter.ids\" item=\"i\" open=\"(\" close=\")\" separator=\",\">#{i}</foreach></if></select>");
         var baseline = Map.<String, Object>of("id", value(JDBCType.BIGINT, 1L), "ids", List.of(value(JDBCType.BIGINT, 1L), value(JDBCType.BIGINT, 2L)));
-        var expansion = TemplateEngine.expand(alias, baseline, 16);
-        assertFalse(expansion.truncated()); assertTrue(expansion.scenarios().stream().noneMatch(scene -> scene.containsKey("_parameter.ids")));
+        var expansion = TemplateEngine.expand(alias, baseline);
+        assertTrue(expansion.scenarios().stream().noneMatch(scene -> scene.containsKey("_parameter.ids")));
         assertTrue(expansion.scenarios().stream().anyMatch(scene -> scene.get("ids") instanceof List<?> list && list.size() == 1));
         assertFalse(expansion.scenarios().stream().anyMatch(scene -> scene.get("ids") instanceof List<?> list && list.isEmpty()));
         var scalar = plan("<select>SELECT #{_parameter} <if test=\"_parameter == 'sa'\">WHERE 1=1</if></select>");
-        var scalars = TemplateEngine.expand(scalar, Map.of("$value", value(JDBCType.VARCHAR, "doctor")), 16);
+        var scalars = TemplateEngine.expand(scalar, Map.of("$value", value(JDBCType.VARCHAR, "doctor")));
         assertTrue(scalars.scenarios().stream().anyMatch(scene -> "sa".equals(((QueryParameter) scene.get("$value")).value())));
     }
 
@@ -252,7 +299,7 @@ class XmlScenariosTest {
                 : ((List<?>) entry.getValue()).stream().map(p -> ParameterCodec.encode((QueryParameter) p)).toList());
         return Map.of("name", name, "expand", false, "values", encoded);
     }
-    private GeneratorConfig read(JSONObject config) throws Exception { JsonSupport.write(directory.resolve("generator.json"), config); return GeneratorConfig.read(directory.resolve("generator.json")); }
+    private GeneratorConfig read(JSONObject config) throws Exception { JsonSupport.write(directory.resolve("generator.json"), config); return inputFixture.apply(GeneratorConfig.read(directory.resolve("generator.json"))); }
     private ManifestGeneration.Result run(JSONObject config) throws Exception { return new ManifestGeneration().run(read(config)); }
     private JSONObject outcome(JSONObject control, String outcome) {
         return control.getJSONArray("outcomes").stream().map(x -> JsonSupport.object(x, "结果")).filter(x -> x.getString("outcome").equals(outcome)).findFirst().orElseThrow();

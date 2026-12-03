@@ -60,18 +60,26 @@ final class QuerySamplingPlan {
 
     /** 作用域分别恢复；UNION/子查询叶子可以提供相同参数的候选，不能跨不相关作用域拼装不同参数。 */
     static List<Read> build(TemplateEngine.Bound bound, JdbcSamples samples) throws Exception {
+        return build(bound, samples, false);
+    }
+
+    /** 条件兜底前仅恢复投影中的真实列参数；返回的各作用域独立，调用方必须核对剩余参数覆盖。 */
+    static List<Read> buildProjection(TemplateEngine.Bound bound, JdbcSamples samples) throws Exception {
+        return build(bound, samples, true);
+    }
+
+    private static List<Read> build(TemplateEngine.Bound bound, JdbcSamples samples, boolean projectionOnly) throws Exception {
         SqlShape.analyze(bound.sql());
         Select select = (Select) CCJSqlParserUtil.parse(bound.sql());
         if (select.getWithItemsList() != null && !select.getWithItemsList().isEmpty()) throw new IllegalArgumentException("自动采样尚不支持 CTE 作用域");
         // 先核对全部实际表范围，不能只验证选中叶子的表而漏掉隐藏引用。
         for (String table : new TablesNamesFinder().getTableList((Statement) select)) samples.table(table);
         List<PlainSelect> scopes = new ArrayList<>(); collect(select, scopes);
-        if (scopes.size() > 32) throw new IllegalArgumentException("自动采样查询作用域超过 32");
         List<Read> result = new ArrayList<>();
         for (int i = 0; i < scopes.size(); i++) {
             PlainSelect scope = scopes.get(i);
             if (!(scope.getFromItem() instanceof Table)) continue;
-            result.add(read(scope, bound.parameterPaths(), samples, "scope-" + (i + 1)));
+            result.add(read(scope, bound.parameterPaths(), samples, "scope-" + (i + 1), projectionOnly));
         }
         return result;
     }
@@ -80,7 +88,6 @@ final class QuerySamplingPlan {
         if (select instanceof ParenthesedSelect nested) { collect(nested.getSelect(), scopes); return; }
         if (select instanceof SetOperationList union) { for (Select part : union.getSelects()) collect(part, scopes); return; }
         if (!(select instanceof PlainSelect plain)) throw new IllegalArgumentException("自动采样查询结构尚不支持");
-        if (scopes.size() >= 32) throw new IllegalArgumentException("自动采样查询作用域超过 32");
         scopes.add(plain);
         if (plain.getFromItem() instanceof ParenthesedSelect from) collect(from.getSelect(), scopes);
         if (plain.getJoins() != null) for (Join join : plain.getJoins()) {
@@ -92,9 +99,11 @@ final class QuerySamplingPlan {
         };
         if (plain.getWhere() != null) plain.getWhere().accept(visitor);
         if (plain.getHaving() != null) plain.getHaving().accept(visitor);
+        if (plain.getSelectItems() != null) plain.getSelectItems().forEach(item -> item.getExpression().accept(visitor));
     }
 
-    private static Read read(PlainSelect scope, List<String> parameterPaths, JdbcSamples samples, String scopeName) throws Exception {
+    private static Read read(PlainSelect scope, List<String> parameterPaths, JdbcSamples samples, String scopeName,
+                             boolean projectionOnly) throws Exception {
         if (scope.getQualify() != null || scope.getOracleHierarchical() != null) {
             throw new IllegalArgumentException("自动采样尚不能恢复复杂行筛选");
         }
@@ -119,10 +128,21 @@ final class QuerySamplingPlan {
         }
         Map<String, List<Cell>> mapped = new LinkedHashMap<>();
         Set<Integer> mappedPositions = new LinkedHashSet<>();
-        for (Expression predicate : predicates) {
+        if (!projectionOnly) for (Expression predicate : predicates) {
             bindings(predicate, parameterPaths, relations, mapped, mappedPositions);
             for (Integer position : directParameters(predicate)) if (!mappedPositions.contains(position)) {
                 throw new IllegalArgumentException("采样谓词参数含无法反推的计算或转换");
+            }
+        }
+        if (scope.getSelectItems() != null) for (var item : scope.getSelectItems()) {
+            projectionBindings(item.getExpression(), parameterPaths, relations, mapped, mappedPositions);
+        }
+        // 投影中重复使用同一参数路径时复用 WHERE 的真实绑定；独立 JDBC 位置不能因比较常量相同而合并。
+        if (!projectionOnly && scope.getSelectItems() != null) for (var item : scope.getSelectItems()) {
+            for (Integer position : directParameters(item.getExpression())) {
+                if (position <= 0 || position > parameterPaths.size() || !mapped.containsKey(parameterPaths.get(position - 1))) {
+                    throw new IllegalArgumentException("投影参数无法映射到同一作用域的真实列或已有参数路径");
+                }
             }
         }
         LinkedHashMap<Cell, Integer> positions = new LinkedHashMap<>(); Map<String, List<Integer>> paths = new LinkedHashMap<>();
@@ -160,7 +180,7 @@ final class QuerySamplingPlan {
                 !grouping.isEmpty() ? "GROUP_KEYS" : order.isEmpty() ? "SOURCE_PREFIX" : "UNIQUE_KEYS");
     }
 
-    /** 无可见唯一键时仍允许读取受预算限制的前缀；只冻结本轮样本，不承诺重采样顺序。 */
+    /** 无可见唯一键时仍允许读取完整样本；只冻结本轮样本，不承诺重采样顺序。 */
     private static List<String> sampleOrder(Map<String, Relation> relations) {
         if (relations.values().stream().anyMatch(relation -> relation.table().keys().isEmpty())) return List.of();
         return relations.values().stream().flatMap(relation -> relation.table().keys().get(0).stream()
@@ -249,6 +269,30 @@ final class QuerySamplingPlan {
     }
 
     private static boolean aggregate(String sql) { return sql.matches("(?is)^(COUNT|SUM|AVG|MIN|MAX)\\(.*"); }
+
+    /** 只遍历投影表达式来识别直接列比较，不把原投影函数或 CASE 执行成辅助查询，也不越过子查询作用域。 */
+    private static void projectionBindings(Expression expression, List<String> paths, Map<String, Relation> relations,
+                                           Map<String, List<Cell>> mapped, Set<Integer> positions) {
+        if (expression == null) return;
+        expression.accept(new ExpressionVisitorAdapter() {
+            @Override protected void visitBinaryExpression(BinaryExpression binary) {
+                if (COMPARISONS.contains(binary.getClass().getSimpleName()) || binary instanceof LikeExpression) {
+                    bindings(binary, paths, relations, mapped, positions);
+                }
+                super.visitBinaryExpression(binary);
+            }
+            @Override public void visit(Between between) {
+                bindings(between, paths, relations, mapped, positions);
+                super.visit(between);
+            }
+            @Override public void visit(InExpression in) {
+                bindings(in, paths, relations, mapped, positions);
+                super.visit(in);
+            }
+            @Override public void visit(ParenthesedSelect nested) { /* 子查询只在自身作用域恢复参数。 */ }
+            @Override public void visit(Select nested) { /* 子查询只在自身作用域恢复参数。 */ }
+        });
+    }
 
     /** 支持直接比较、IN、BETWEEN 与只包裹通配符的 CONCAT LIKE；其他计算不能把字段值冒充可逆参数。 */
     private static void bindings(Expression expression, List<String> paths, Map<String, Relation> relations, Map<String, List<Cell>> mapped, Set<Integer> positions) {

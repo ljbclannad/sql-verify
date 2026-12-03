@@ -1,61 +1,40 @@
-# 双库 SQL 验证器
+# SQL 验证器
 
-验证器将清单中的**同一 SQL 和固定参数**分别用于两个 JDBC 数据源，比较实际结果，生成 JSON 证据和离线 HTML 报告。运行不需要业务源码、Mapper、DTO、MyBatis 或 Spring。
+验证器把清单中的每条 SQL 和固定参数交给指定数据库执行；默认双库模式分别执行源库与目标库，单库模式执行一个数据源，生成 `verification.json` 和 `verification.csv`。查询与受控 DML 共用入口，不依赖业务源码、Mapper、DTO、MyBatis 或 Spring。
 
-支持两种独立模式：查询比较，以及受控 INSERT / UPDATE 的前后回查、回滚和恢复检查。先从查询模式开始；已有清单即可运行，不必使用提取器或生成器。
+## 安装与运行
 
-## 获取运行包
-
-运行需要 Java 17。ZIP / TAR.GZ 包自带全部运行依赖及 MySQL Connector/J 8.0.33；解压后无需 Gradle。源码用户在仓库根目录构建：
+运行需要 Java 17。独立 ZIP / TAR.GZ 自带运行依赖及 MySQL Connector/J；额外 JDBC 驱动及依赖放入 `drivers/`，不递归加载，也不应混放同一驱动的多个版本。
 
 ```bash
 ./gradlew :sql-verifier:distZip :sql-verifier:distTar
 ./gradlew :sql-verifier:installDist
 ```
 
-归档位于 `sql-verifier/build/distributions/`；可直接运行的目录位于 `sql-verifier/build/install/sql-verifier/`。
+归档在 `build/distributions/`，安装目录在 `build/install/sql-verifier/`。在解压包根目录执行：
 
-```text
-sql-verifier-<版本>/
-├── bin/                 macOS / Linux 和 Windows 启动脚本
-├── lib/                 验证器及依赖
-├── drivers/             额外 JDBC 驱动及依赖 JAR 放在这里
-├── config/verifier/     查询和 DML 配置示例
-└── examples/verifier/   清单和人工报告示例
+```bash
+./bin/sql-verifier --config config/verifier/verification.json
 ```
 
-脚本优先使用 `JAVA_HOME`，否则从 `PATH` 查找 Java。额外驱动放入 `drivers/` 后，填写对应 `driverClassName` 和 `jdbcUrl`；只加载 `lib/*` 与 `drivers/*`，不递归，不应混放同一驱动的多个版本。
+Windows 使用 `bin\sql-verifier.bat --config config\verifier\verification.json`。脚本优先使用 `JAVA_HOME`，否则使用 `PATH` 中的 Java。
 
-## 跑通一次查询
+源码用户从仓库根目录运行：
 
-### 1. 准备清单
+```bash
+./gradlew :sql-verifier:verify -PsqlVerifyConfig=config/local/verification.json
+```
 
-在 `config/verifier/` 下创建 `queries.json`。以下查询不依赖业务表，适合先核对连接和绑定：
+也接受 `--args='--config ...'`，与 `-PsqlVerifyConfig` 二选一。根目录 `./gradlew run` 是提取器入口。
+
+## 查询配置
+
+双库查询配置只接受 `queries`、`output`、`datasources` 三个顶层参数。所有输入条目均进入验证，不再提供 ID 筛选、并发、行数、比较声明、预算等配置；旧参数会明确报错，不会被静默忽略。单库查询使用下文的独立配置。
 
 ```json
 {
-  "queries": [
-    {
-      "id": "example.echo",
-      "sql": "SELECT ? AS value",
-      "parameters": [{"jdbcType": "VARCHAR", "value": "示例"}]
-    }
-  ]
-}
-```
-
-参数数组按顺序对应 SQL 中的 `?`。无参数时可省略 `parameters`，ID 必须唯一。已有生成器清单时直接使用，无需重新编辑。
-
-### 2. 准备配置和密码
-
-在同目录创建 `verification.json`，替换为实际测试数据源：
-
-```json
-{
-  "queries": "queries.json",
-  "output": "../../reports/queries",
-  "rows": 30,
-  "concurrency": 16,
+  "queries": "querys.json",
+  "output": "../../build/sql-verification",
   "datasources": {
     "source": {
       "driverClassName": "com.mysql.cj.jdbc.Driver",
@@ -73,207 +52,97 @@ sql-verifier-<版本>/
 }
 ```
 
-在启动终端的环境中设置两个密码变量。Bash 可交互输入，避免把密码字面量写进命令：
+命令行路径相对于调用目录；JSON 内 `queries/dmlCases/output/passwordFile` 相对于配置文件目录。凭据使用环境变量或 `passwordFile`，每侧二选一；禁止明文 `password` 或 URL 内凭据。密码文件仅移除末尾一个换行，不能为空。
 
-```bash
-read -r -s SQL_SOURCE_PASSWORD
-read -r -s SQL_TARGET_PASSWORD
-export SQL_SOURCE_PASSWORD SQL_TARGET_PASSWORD
-```
-
-其他 Shell 使用各自的输入方式。PowerShell 可使用：
-
-```powershell
-$env:SQL_SOURCE_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '源库密码' -AsSecureString)).Password
-$env:SQL_TARGET_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '目标库密码' -AsSecureString)).Password
-```
-
-也可将 `passwordEnv` 替换为 `passwordFile`，值为密码文件路径。每侧必须二选一，密码不能为空；文件只移除末尾一个换行，保留密码中的空格。不支持直接填写 `password`，JDBC URL 不得携带凭据。
-
-### 3. 运行并打开报告
-
-在运行包根目录执行：
-
-```bash
-./bin/sql-verifier --config config/verifier/verification.json
-```
-
-Windows 使用 `bin\sql-verifier.bat --config config\verifier\verification.json`。打开终端打印的 `verification.html`，看结论并点击 ID 查看双侧详情。
-
-源码用户可把配置和清单放在仓库的 `config/local/`，将 `output` 设为 `../../build/sql-verification`，从仓库根目录运行：
-
-```bash
-./gradlew :sql-verifier:verify -PsqlVerifyConfig=config/local/verification.json
-```
-
-根目录 `./gradlew run` 是提取器入口。验证器也接受 `--args='--config ...'`，与 `-PsqlVerifyConfig` 二选一。
-
-## 配置和清单规则
-
-### 路径与筛选
-
-命令行 `--config` / `--report` 相对于启动目录；通过仓库 Gradle 启动时以仓库根目录为基准。JSON 中的 `queries`、`dmlCases`、`output`、`passwordFile` 都相对于 JSON 所在目录。
-
-`queryIds` 精确选择查询；省略或 `[]` 表示全清单。未知或重复 ID 报错，不支持模糊匹配。使用生成清单时，应清除演示配置的 `smoke.*` 筛选和不适用的比较声明。
-
-### 常用配置
-
-| 字段 | 默认值或要求 | 含义 |
-| --- | --- | --- |
-| `queries` | 查询模式必填 | 固定查询清单，与 `dmlCases` 二选一 |
-| `output` | 必填 | 报告父目录，每轮创建独立子目录 |
-| `rows` | `30`，正整数 | 每侧保存的最大行数，再额外探测一行 |
-| `concurrency` | 查询 `16`，范围 1—32 | 查询工作线程数；设为 1 串行执行 |
-| `queryTimeoutSeconds` | `30`，正整数 | JDBC 查询超时秒数，实际效果由驱动决定 |
-| `maxResultBytes` | `5242880`，正整数 | 每条每侧结果值的 UTF-8 字节限额 |
-| `queryIds` | 空数组 | 精确筛选查询 |
-| `comparison` | 可省略 | 顺序、稳定范围、预期空结果声明 |
-| `datasources.source/target` | 必填 | 两侧驱动、URL、用户名和外部密码引用 |
-| 数据源内 `connectTimeoutMillis` | `10000` | 传给驱动的 `connectTimeout`，毫秒 |
-| 数据源内 `socketTimeoutMillis` | `30000` | 传给驱动的 `socketTimeout`，毫秒 |
-
-未知字段会报错。行数和体积限制约束客户端取数，不保证减少数据库扫描、排序或驱动内部缓冲；网络超时属性也需驱动支持。
-
-参数支持 `VARCHAR` 字符串、`INTEGER` 整数、`BIGINT/DECIMAL` 十进制字符串、`BOOLEAN` 布尔值及 ISO 本地格式的 `DATE/TIME/TIMESTAMP`。每种类型均可显式填 `null`，不能缺少 `value`；日期时间不带时区偏移。完整查询和 DML 格式集中在[清单契约](../sql-query-contract/README.md)。
-
-## 查询结果比较
-
-默认按两库数据已对齐处理，工具不会同步或核验数据基线。先明确要比较哪些数据，再解释结果；会话时区、SQL 模式和目标兼容模式也应保持可比较。
-
-默认 `UNORDERED` 将整行按无序集合比较，并保留重复次数；例如两侧各有两条相同行，与一侧只有一条不同。`ORDERED` 则按返回位置逐行比较。列名和 JDBC 列类型不作独立核验，行内值仍按列位置比较。
-
-数值 `1.0` 与 `1.00` 等价；字符串保留大小写及尾空格，null 与空字符串不同。日期、时间、时间戳保留类别和小数秒，按本地值比较，不自动转换时区。
-
-### 顺序、分页和空结果
-
-以下是可加入验证配置的片段，所有 ID 必须存在于完整清单：
+查询清单示例：
 
 ```json
 {
-  "comparison": {
-    "orderedQueryIds": ["record.list"],
-    "stableRangeQueryIds": ["record.list", "record.page"],
-    "expectedEmptyQueryIds": ["record.noMatch"]
+  "queries": [
+    {
+      "id": "example.echo",
+      "sql": "SELECT ? AS value",
+      "parameters": [{"jdbcType": "VARCHAR", "value": "示例"}]
+    }
+  ]
+}
+```
+
+参数数组按顺序绑定 `?`，无参数可省略。生成器输出的 `querys.json` 可直接使用。详见[清单契约](../sql-query-contract/README.md)及[公开配置](../config/verifier/README.md)。
+
+生成器使用 `1=0` 替换无法恢复参数的条件时，查询携带可选 `parameterFallback`，包括原 SQL、原因、原条件与参数位置。验证器继续执行改写后的 SQL；单库和双库 JSON 均保留该字段及 `verificationScope`，CSV 增加“原始SQL”“条件替换说明(JSON)”“验证范围”。运行结果仍按实际执行是否成功判断；双库最终比较固定为 `INCONCLUSIVE`，即使改写后结果相同，也不表示原条件或原查询数据结果兼容。被保留的投影函数、表和字段若不兼容，数据库错误仍正常记录。
+
+输入或生成问题通过清单内 `generationIssues` 保留原始 ID、SQL 和原因；这些条目不会执行，也不进入 JSON/CSV 执行报告；仍计入运行状态及退出码，生成原因查看生成器 `error.json`。参数完整的查询即使源库报错或返回空结果，也保留两侧验证路径。源库普通 SQL 错误不阻止目标库尝试；连接已经不可用时明确记录未执行原因。
+
+## 单库查询
+
+单库模式使用 `mode: "single"`、`queries`、`output`、`datasource`，不需要源库，也不进行结果比较。参考[单库配置](../config/verifier/verification.single.example.json)：
+
+```json
+{
+  "mode": "single",
+  "queries": "querys.json",
+  "output": "../../build/sql-verification",
+  "datasource": {
+    "driverClassName": "com.mysql.cj.jdbc.Driver",
+    "jdbcUrl": "jdbc:mysql://localhost:3306/test_database",
+    "username": "readonly",
+    "passwordEnv": "SQL_VERIFY_PASSWORD"
   }
 }
 ```
 
-| 字段 | 什么时候填写 |
-| --- | --- |
-| `orderedQueryIds` | 返回顺序本身也必须一致 |
-| `stableRangeQueryIds` | 已人工核实排序和取数范围稳定，例如排序末尾有唯一键，分页参数与数据一致 |
-| `expectedEmptyQueryIds` | 明确预期该查询为空；两侧均空才满足预期 |
+全部输入条目都会处理，仍拒绝 `queryIds`、预算、行数、并发和比较声明等旧参数，也不能与 `datasources` 或 DML 混用。空结果或截断的成功查询按执行成功记录；参数缺失、驱动或连接失败以及 SQL 执行错误均为失败。
 
-工具不会因为有 `ORDER BY` 就自动认定稳定。**分页、截断或顺序比较须同时有外层 `ORDER BY` 和稳定范围声明。** 不满足时，即使已读行一致也不能通过。
-
-| 报告范围 | 含义 |
-| --- | --- |
-| `FULL` | 两侧均完整读取 SQL 返回结果 |
-| `PAGE` | SQL 含限行或分页，且返回结果完整读完 |
-| `PREFIX` | 两侧仍有后续行，只比较已保存的前 N 行 |
-| `UNKNOWN` | 无法确认共同范围 |
-
-分页识别是有限语法检查，不是完整方言解析。两侧均空且未声明预期为空时，判定内容覆盖不足；`COUNT=0` 是一行聚合值，可以正常比较。
-
-### 结论怎么读
-
-`comparison.observedStatus` 只描述已读行值；`comparison.status` 才是纳入执行状态、读取范围和空结果预期后的结论：
-
-- `MATCH`：确认范围内一致。
-- `DIFFERENT`：确认范围内存在差异。
-- `INCONCLUSIVE`：执行失败、范围不确定或证据不足，不能判断通过。
-
-每条最多展示 5 个差异样例，全部差异数量及原始行仍保留。前 N 行一致只代表前缀，不代表全部结果一致。
-
-## 工作原理与运行限制
-
-查询流程依次完成清单读取、SQL 预检、两侧参数绑定与执行、结果读取、整行比较和落盘。只接受保守识别的单条 SELECT 或查询型 WITH；拒绝多语句、写入、锁定、未展开模板、可执行注释和优化器提示。语法检查不能证明任意 SQL 无副作用，应使用查询权限账号。
-
-并发时实际线程数为配置值与有效查询数的较小值。每个线程独占一对连接，同条查询先 source 后 target，最多使用两倍线程数的连接。主线程写出并同步该条结果后，工作线程才领取下一条，限制未落盘结果占用。
-
-并发适用于互相独立的查询，不提供共同事务快照；依赖会话变量或执行顺序时设为 1。并发报告按落盘顺序保存，用 `id` 和逻辑序号 `sequence` 定位。
-
-输入有误的条目标记 `NOT_EXECUTED`，其他有效条目继续。初始化时任一线程某侧连接失败，该侧整体不可用；运行中 SQLState `08` 会停止该侧的新执行，另一侧继续。不自动重连、重试或中断续跑；写盘和调度失败会停止本轮。
+JSON 使用 `mode: "SINGLE_QUERY"`，每条查询的唯一执行证据放在 `execution`。CSV 类型为“单库查询”，实际数据源的状态、结果和错误放在“目标库”列；“源库”列显示不适用，不据此产生失败。单库和双库使用相同启动脚本及离线 CSV 转换入口。
 
 ## 报告与退出码
 
-| 文件 | 用途 |
+每轮在 `output` 下创建独立目录，正常收尾仅包含两份文件：
+
+- `verification.json`：实际执行条目的结构化证据，包括 SQL、参数、两侧结果、错误阶段、SQLState、错误码及比较信息。
+- `verification.csv`：已执行条目的中文明细，失败优先，可用 Excel 打开；SQL 和两侧执行报错紧跟运行结果列。
+
+JSON 和 CSV 都只展示至少一侧真正进入 SQL 执行的条目：查询成功或错误阶段为 `EXECUTE/READ` 可进入报告；两侧均停在输入、连接、准备或绑定阶段时排除。单库按唯一执行侧判断。DML 以主写入 SQL 的 `dmlAttempted` 为准，仅回查、预检或被禁止的 DELETE 不计执行；旧报告仅在成功状态或明确执行耗时证据支持时纳入。某一侧已执行时，另一侧的错误和未执行原因仍完整保留。
+
+两份报告均按失败组、成功组排序，组内保持原落盘顺序，`sequence` 身份不重编。`reportScope` 为 `EXECUTED_ONLY`，`execution.resultOrder` 为 `FAILURES_FIRST`。查询 `summary` 包含 `reportedQueries/successfulQueries/failedQueries`、侧结果次数及双库比较统计；DML 使用 `reportedCases/passed/failed`。统计只覆盖公开条目，输入或生成失败不加入执行统计；它们仍影响 CLI 状态与退出码，零条执行的空报告不能视为整轮成功。
+
+CSV 使用 UTF-8 BOM、CRLF 和标准 CSV 双引号转义，保留逗号、引号、多行 SQL 及参数。以公式字符或危险控制字符开头的文本添加单引号前缀，避免 Excel 将其作为公式；JSON 保留脱敏后的原文。CSV 不截断长字段；Excel 自身的单元格长度限制可能影响展示，此时读取 JSON。
+
+双库“运行结果”在源、目标两侧均为 `SUCCESS` 时为成功，已入报告的条目任一侧失败或未执行均为失败；单库仅依据实际执行侧判定。空结果 `[]`、显式 `null`、未记录结果分别展示；查询结果差异不会混入运行成功与否，而在“比较结论”独立展示。DML 前置条件、影响行数及数据断言、总体验证结论也必须通过；回滚、恢复或清理未确认，以及连接关闭错误，也会记为失败。
+
+查询默认比较完整行、忽略顺序并保留重复次数。`MATCH/DIFFERENT/INCONCLUSIVE` 分别表示一致、差异和无法判定。前缀、分页或未确认范围的相同行不能证明全量一致；双侧为空也不自动证明业务正确。JSON 保留读取范围和比较原因；不提供按 ID 声明顺序、稳定范围或预期空结果的配置。
+
+内部临时日志逐条同步落盘并流式汇总；正常或受控失败收尾时清理，不作为交付文件。强制终止进程不保证清理完成。CSV 按条目流式读取正式 JSON，转换失败保留 JSON 和已有 CSV。没有 HTML、XLSX 或页面资源。
+
+| 退出码 | 含义 |
 | --- | --- |
-| `queries.jsonl` / `cases.jsonl` | 逐条同步保存结果；中断后已完整写入的行仍可读取 |
-| `verification.json` | 正常收尾后生成的正式汇总和完整证据 |
-| `verification.html` | 离线首页，支持筛选和分页 |
-| `target-execution-failures.xlsx` | 自动导出的目标库执行失败明细，含 SQL、参数、阶段、SQLState、错误码与用例 ID |
-| `html/<生成批次>/` | 独立条目详情，须与首页一起保存 |
+| `0` | 非空查询清单的所需各侧全部执行成功且报告生成成功；DML 全部验证通过并完成清理 |
+| `2` | 查询存在失败、未执行、输入错误或空清单；DML 存在未通过用例且正常收尾 |
+| `1` | 配置、清单级输入、调度、DML 清理、写盘或 CSV 生成失败 |
 
-报告保存 SQL、参数、双侧行值、执行错误、读取范围和比较结论。DML 另有前后预期、回滚、恢复与清理状态。配置密码会脱敏，但业务数据仍需妥善保管。临时文件不表示运行完成，旧 HTML 批次不自动清理。
+报告隐藏已配置密码，但仍含 SQL、参数及数据，应按业务数据要求保管。
 
-| Java 退出码 | 含义 |
-| --- | --- |
-| `0` | 非空所选清单全部通过，DML 同时完成清理 |
-| `2` | 完整报告中存在错误、差异、无法判定、未执行或空清单；DML 清理已确认 |
-| `1` | 启动、配置、清单级错误，或调度、清理、写盘、HTML 或 Excel 生成等运行故障 |
+## 执行保护
 
-Gradle 将非零 Java 退出码显示为任务失败。没有有效查询时不连接数据库。公开基础示例中的 `smoke.rows31` 未声明稳定范围，预期返回 2；`smoke.error` 是故意失败的查询，默认未选中。
+覆盖全部 SQL 不等于取消执行保护。内部保留查询超时、受限结果读取、只读预检与初次建连失败后的停用规则，不开放为顶层参数。查询默认每侧读取 30 行并探测下一行，执行超时 30 秒、结果字节保护 5 MiB；数据源默认连接超时 10 秒、读取超时 30 秒。具体驱动超时效果可能不同。
 
-每次查询或 DML 验证生成正式 JSON 后，默认生成 Excel，无需增加配置。查询收录 `target.status=FAILED`，DML 收录 `target.execution=FAILED`，DML 错误列只列出 EXECUTE 阶段。源侧失败、结果差异、未执行及仅清理失败不计入目标执行失败；零条失败仍生成空明细，并保留运行状态和统计。SQL 或参数超出单元格限制时分行保存，按分段序号拼接。查询与 DML 分别输出在各自本轮目录，不跨轮次合并。
+查询只接受检查通过的单条 SELECT 或查询型 WITH。写入、锁定、多语句、未展开模板等保留明确失败原因。工作线程分别持有两侧连接，结果比较后逐条落盘。运行期 SQLState `08` 连接失效只影响该线程的对应会话，当前查询失败不重试，下一条新查询前由所属线程按原只读及超时设置重建一次。重建失败时该查询记录连接错误，后续新查询仍可各尝试一次；其他健康线程继续执行。环境证据保留 `reconnections` 的触发查询、前次错误及重建状态。初次建连失败仍按整侧不可用处理；工具不提供跨库一致性快照。行数保护不保证减少数据库扫描成本。
 
-已有完整 JSON 可离线重新生成 HTML 和 Excel，不需要配置或数据库：
+## 受控 DML
+
+配置只把 `queries` 替换为 `dmlCases`，其余仍为 `output/datasources`。参考 [DML 配置](../config/verifier/verification.dml.example.json)及[用例示例](../examples/verifier/dml-cases.design.json)。不再接受 `allowedTables/caseIds/concurrency` 等顶层配置；有效用例经严格 SQL 校验后推导作用表，JSON 的 `tables` 记录本轮解析出的表名；执行时仍按实际 catalog/schema/table 核对写入与回查是同一张表。
+
+每侧每例使用新连接，按“前置回查 → 写入 → 后置回查 → 回滚 → 恢复检查 → 关闭”执行，成功和失败都回滚，不提交。回查需定义完整前后数据和列类型。仅支持受控 INSERT/UPDATE，DELETE 和不支持的写法影响运行退出码，但未执行主 SQL 的条目不进入执行报告。
+
+支持显式列名单行 INSERT、主键/唯一键等值定位 UPDATE、受控单列唯一键 IN UPDATE。禁止任意函数、多语句和范围不明的写入；回查必须覆盖完整定位键及写入列，不带额外业务过滤。元数据需确认事务能力、唯一键、触发器与外键级联等条件。MySQL 协议下必须明确识别受支持事务引擎；YashanDB 另核验服务端会话状态。
+
+普通 SQL 错误且清理确认后可继续；回滚、恢复或清理未确认时停止后续写入，并给出原因。仅事务恢复已确认后的关闭通信错误可允许后续用例继续，当前用例仍失败。自增、序列及外部副作用不保证回滚恢复。
+
+## 离线转换
 
 ```bash
 ./bin/sql-verifier --report reports/queries/<本轮目录>/verification.json
 ```
 
-源码入口为 `./gradlew :sql-verifier:verify --args='--report build/sql-verification/<本轮目录>/verification.json'`。只有 JSONL 时不能转换。转换返回 0 仅代表 HTML 和 Excel 生成成功，原数据库结论不变；失败时保留 JSON 和已有首页。
-
-## 受控 DML 验证
-
-### 准备和运行
-
-DML 每条包含一条写 SQL、固定参数、预期影响行数，以及回查 SQL 和完整前后数据。可使用[写入配置](../config/verifier/verification.dml.example.json)和[三类用例](../examples/verifier/dml-cases.design.json)。
-
-示例要求两库都已建好 `demo_order(id, status, amount)`：`id` 为 INTEGER 主键，`status` 为 VARCHAR，`amount` 为 DECIMAL；记录 1001 为 `PENDING / 12.50`，1002 不存在。工具不建表或初始化数据。
-
-复制配置到 `config/local/verification-dml.json`，核对连接、表和凭据后，在仓库根目录运行：
-
-```bash
-./gradlew :sql-verifier:verify -PsqlVerifyConfig=config/local/verification-dml.json
-```
-
-| 写入专用配置 | 要求 |
-| --- | --- |
-| `dmlCases` | 替代 `queries`，两者必须二选一 |
-| `allowedTables` | 非空精确表名列表，按实际 catalog/schema 核对 |
-| `caseIds` | 精确筛选，省略或空数组执行全部 |
-| `concurrency` | 默认且只能为 1 |
-| 公共配置 | 沿用数据源、output、rows、超时和体积限制；不能填写 `queryIds` 或 `comparison` |
-
-### 支持什么写入
-
-验证器不执行 DELETE；即使 `caseIds` 显式选择删除用例，也会在建连前记录为 `NOT_EXECUTED`，错误阶段为 `INPUT`，原因为“验证器已禁用 DELETE，不执行删除用例”。其他有效 INSERT / UPDATE 用例继续执行。选中清单含 DELETE 时，未执行数计入汇总，正常收尾返回退出码 2；不将跳过视为验证通过。生成器仍可生成 DELETE 清单。
-
-| 操作 | 允许范围 |
-| --- | --- |
-| INSERT | 显式列名单行 VALUES，使用参数绑定 |
-| UPDATE | 完整主键或唯一键等值定位；支持参数赋值、精确数值列的固定整数、同列加一或限定的 null→1 CASE |
-| DELETE | 禁止执行，在建连前记录为未执行 |
-| 多行 UPDATE | 完整单列主键或唯一键的非空 `IN (?,...)`，不得混用其他 WHERE 条件或修改任何唯一键字段 |
-
-UPDATE 的整组 WHERE 条件允许一层外括号，例如 `UPDATE demo_order SET status=? WHERE (id=?)`，用于接收 MP Wrapper 结构；原有唯一键、条件语法与恢复检查保持不变，不支持 OR 或任意嵌套表达式。
-
-普通 UPDATE 等值路径可附加 AND 连接的 `列 IS NOT NULL`、`列 != 整数` 或 `<>` 条件；固定整数须在有符号 64 位范围内。CASE 仅限 `CASE WHEN 列 IS NULL THEN 1 ELSE 列 + 1 END`，各处必须是同一列。不接受注释、多语句、任意函数或运算、OR，以及字符串/小数字面量赋值。
-
-回查必须投影完整定位键和所有显式写入字段，只用同一定位键及相同类型和值的参数筛选，不带业务过滤；不接受星号、聚合、别名、LIMIT 或锁定。IN 参数顺序须一致，数量不得超过 `rows`。前置、后置、恢复结果都必须读全，截断不能通过。
-
-### 事务和恢复原理
-
-每侧每例使用新连接，关闭自动提交并使用 `READ_COMMITTED`：**检查环境 → 前置回查 → 执行写入 → 后置回查 → 无条件回滚 → 恢复回查 → 回滚恢复读取事务并关闭**。两侧各自核对预期，再比较结果；相同报错或相同错误修改均不通过。
-
-MySQL 协议下只接受引擎明确为 `InnoDB` 或 `YashanDB` 的事务表，并核查唯一键、可见触发器和外键级联。未知元数据或核查失败会拒绝写入。YashanDB 还在每例写入前核对服务端 `@@autocommit=0`、`@@tx_isolation=READ-COMMITTED`、`@@tx_read_only=0`。H2 只作为测试夹具支持。
-
-UPDATE 向 Connector/J 请求 `useAffectedRows=true`，URL 中显式冲突会被拒绝。运行期间应保持表结构、索引和引擎稳定；表元数据仅在本轮按侧缓存，业务行每例重新读取。
-
-普通 SQL 失败且清理通过时可继续另一侧。仅当写入已回滚、恢复检查通过、恢复读取事务已成功回滚，且此前无事务断连或清理异常时，关闭连接的通信异常（SQLState 以 `08` 开头）不停止后续用例。报告保留 `CLOSE` 错误和 `close: FAILED`，`cleanup: PASS` 表示事务恢复已确认，`cleanupReason` 说明允许继续的原因；该用例仍为 `FAIL`，整轮正常结束返回 2。
-
-其他关闭错误、活动事务断连、回滚或恢复未确认仍停止后续写入。回滚调用成功不等于恢复成功，应看报告的 `runStatus` 和逐侧清理证据。
-
-不支持提交、XA、重试或自动补偿。自增、序列及外部副作用不保证恢复，提交阶段和其他连接可见性不在验证范围；实际事务行为以指定环境的报告为准。
+`--report` 按当前规则原位规范化已有 JSON（过滤未执行条目、失败优先、重算执行统计），再重建同目录 `verification.csv`；保留原执行时间与逐条 SQL 证据，不读取配置或连接数据库。与 `--config` 二选一；返回 0 仅代表转换成功，不改变原数据库结论。可用[人工查询报告](../examples/verifier/reports/query/verification.json)或[人工 DML 报告](../examples/verifier/reports/dml/verification.json)练习转换，它们不是真实环境验证记录。

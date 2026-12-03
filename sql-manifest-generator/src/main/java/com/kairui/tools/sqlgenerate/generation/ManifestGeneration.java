@@ -8,9 +8,12 @@ import com.kairui.tools.sqlgenerate.sampling.AutomaticQuerySamples;
 import com.kairui.tools.sqlgenerate.sampling.DmlGenerator;
 import com.kairui.tools.sqlgenerate.sampling.ExpandedSqlSamples;
 import com.kairui.tools.sqlgenerate.sampling.JdbcSamples;
+import com.kairui.tools.sqlgenerate.sampling.RepresentativeSamples;
+import com.kairui.tools.sqlgenerate.sampling.ProjectionParameters;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
 import com.kairui.tools.sqlgenerate.sql.InvalidQueryStructure;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
+import com.kairui.tools.sqlgenerate.sql.FalsePredicateFallback;
+import com.kairui.tools.sqlgenerate.support.SamplingIssue;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 import com.kairui.tools.sqlgenerate.template.XmlCoverage;
@@ -43,13 +46,13 @@ import java.util.LinkedHashSet;
 import java.util.TreeMap;
 import java.util.Objects;
 
-/** 按固定输入生成候选，统一去重/配额，再写出并契约回读；不承担双库验证。 */
+/** 按固定输入生成候选，统一去重，再写出并契约回读；不承担双库验证。 */
 public final class ManifestGeneration {
-    public record Result(Path directory, int queries, int dmlCases, int exitCode) { }
-    private record Candidate(String key, String id, String operation, String table, String structure,
-                             boolean comprehensive, boolean simpleSource,
+    public record Result(Path directory, int queries, int dmlCases, int exitCode, Map<String, Object> evidence) { }
+    private record Candidate(String key, String id, String operation, String table, String structure, String originalStructure,
+                             boolean comprehensive,
                              Map<String, Object> entry, List<Map<String, Object>> sources) { }
-    private record QuotaRequest(String table, String operation, int target) { }
+
 
     /** 单条定义向整轮汇总写入的候选与证据；集合由本轮运行持有，按原处理顺序更新。 */
     private record GenerationOutput(Map<String, Candidate> sharedCandidates,
@@ -63,11 +66,22 @@ public final class ManifestGeneration {
 
     /** 按输入、生成、输出三个阶段执行；有缺口返回 2，运行或交付失败抛出异常。 */
     public Result run(GeneratorConfig config) throws Exception {
-        // 第一步：读取输入定义、消除来源歧义，并准备本轮共享状态。
-        GenerationRun input = new GenerationRun(config);
-        // 第二步：采样、绑定、源侧探测和选择；返回前完成只读事务关闭。
-        GeneratedSelection generated = input.generate();
-        // 第三步：写出执行清单与报告，契约回读通过后标记 READY。
+        GenerationRun input;
+        GeneratedSelection generated;
+        try {
+            input = new GenerationRun(config);
+            generated = input.generate();
+        } catch (Exception failure) {
+            // 输入读取、事务建立或关闭失败也形成独立失败轮次，不能只留控制台消息。
+            Files.createDirectories(config.output());
+            Path output = Files.createTempDirectory(config.output(), "run-");
+            Map<String, Object> error = Map.of("status", "FAILED", "queryCount", 0, "dmlCaseCount", 0,
+                    "errors", List.of(Map.of("code", "GENERATION_FAILED", "message", safeMessage(failure))));
+            JsonSupport.write(output.resolve("querys.json"), Map.of("queries", List.of()));
+            JsonSupport.write(output.resolve("dml-case.json"), Map.of("cases", List.of()));
+            JsonSupport.write(output.resolve("error.json"), error);
+            return new Result(output, 0, 0, 1, error);
+        }
         return input.writeOutput(generated);
     }
 
@@ -85,39 +99,32 @@ public final class ManifestGeneration {
         private final Map<String, XmlCoverage> xmlCoverage;
         private final Map<String, Object> autoSampling;
         private final Map<String, Object> statementSelections;
-        private final Map<String, QuotaRequest> requests;
-        private final List<Map<String, Object>> quotas;
         private final List<Map<String, Object>> skippedQueries;
         private final List<Map<String, Object>> invalidQueries;
         private final GenerationOutput generationOutput;
 
-        /** 输入阶段：校验目录、读取定义，并初始化后续生成和报告使用的集合。 */
+        /** 输入阶段：校验输入、读取定义，并初始化后续生成和报告使用的集合。 */
         private GenerationRun(GeneratorConfig config) throws IOException {
             this.config = config;
             if (config.output().startsWith(config.input())) throw new IllegalArgumentException("输出目录不能位于提取输入目录中");
             // 全部输入定义及 sql.json 指纹：用于选择定义，并生成输入数量、指纹和每条定义去向的报告。
             this.catalog = ExtractionCatalog.read(config.input());
-            // 本轮诊断：选择、采样、绑定和配额处理持续追加；写入 coverage.json.diagnostics，并参与完整性判断。
             this.diagnostics = new ArrayList<>();
-            // 经过来源/方言消歧和辅助语句排除后的定义；后续逐条交给 DefinitionGeneration 生成候选。
-            this.definitions = ExtractionCatalog.select(catalog, config, diagnostics);
+            // 完整输入定义；后续逐条交给 DefinitionGeneration 生成候选。
+            this.definitions = ExtractionCatalog.allDefinitions(catalog, diagnostics);
             // 全局候选池，键为包含 SQL 结构、参数及回查信息的摘要；合并重复来源，再由 select 挑选最终用例。
             this.candidates = new LinkedHashMap<>();
-            // XML 定义 ID → 定义内选中的场景数；初始为 0，选择后更新，写入 coverage.json.xmlScenarios。
+            // XML 定义 ID → 定义内选中的场景数；初始为 0，选择后更新，保留于本轮内存证据。
             this.xmlCounts = new LinkedHashMap<>();
-            // XML 定义 ID → 条件覆盖跟踪器；求值时记录标签事件，最终结合入选来源生成 coverage.json.xmlCoverage。
+            // XML 定义 ID → 条件覆盖跟踪器；求值时记录标签事件，最终结合入选来源生成本轮条件证据。
             this.xmlCoverage = new LinkedHashMap<>();
-            // 定义 ID → 自动采样证据，如取样范围、样本数及参数来源；写入 coverage.json.autoSampling 解释取值依据。
+            // 定义 ID → 自动采样证据，如取样范围、样本数及参数来源；保留于本轮内存证据 解释取值依据。
             this.autoSampling = new LinkedHashMap<>();
-            // 定义 ID → XML/复杂定义的场景选择报告，含入选原因、尝试次数和缺口；写入 coverage.json.statementSelections。
+            // 定义 ID → XML/复杂定义的场景选择报告，含入选原因、尝试次数和缺口；保留于本轮内存证据。
             this.statementSelections = new LinkedHashMap<>();
-            // 表身份 + 操作类型 → 简单 SQL 配额请求；即使未生成候选，也供 select 补报目标数量和实际 0 条。
-            this.requests = new TreeMap<>();
-            // 简单 SQL 配额执行结果：select 填入每个表/操作的目标数和实际数，写入 coverage.json.quotas。
-            this.quotas = new ArrayList<>();
-            // 因源侧为空而跳过的查询及证据；不进入执行清单，写入 coverage.json.skippedQueries 说明无需执行的原因。
+            // 源侧取样为空且参数未恢复的定义；保留证据，同时通过 generationIssues 交付未生成原因。
             this.skippedQueries = new ArrayList<>();
-            // 明确无效的 SQL 结构及来源，如空 IN、悬空 AND；写入 invalid-queries.json 和覆盖报告，不交给数据库执行。
+            // 明确无效的 SQL 结构及来源，如空 IN、悬空 AND；汇总至 error.json，不交给数据库执行。
             this.invalidQueries = new ArrayList<>();
             this.generationOutput = new GenerationOutput(candidates, diagnostics, xmlCounts, xmlCoverage,
                     autoSampling, statementSelections, skippedQueries, invalidQueries);
@@ -127,20 +134,54 @@ public final class ManifestGeneration {
         private GeneratedSelection generate() throws Exception {
             List<Candidate> selected;
             Map<String, Object> sampling;
-            // 本轮各定义共用 JdbcSamples 的源库连接、读取预算和缓存；有数据源时开启只读事务。
+            // 本轮共用只读连接和完整样本缓存；查询与 DML 均不设累计读取或体积预算。
             // 采样只准备参数和证据，不执行生成的 DML；关闭时回滚，关闭成功后才交付清单。
             try (JdbcSamples samples = new JdbcSamples(config)) {
-                if (config.datasource() != null) {
-                    samples.connect();
-                }
+                // 按需连接：采样源不可用时仍交付已有固定参数，缺参数定义单独记录原因。
+                int processed = 0;
                 for (var definition : definitions) {
                     if (definition.sourceType().equals("XML")) xmlCounts.put(definition.id(), 0);
-                    // 单条定义依次完成：准备显式/采样场景 → 绑定候选 → 源侧探测 → 选择代表用例。
-                    new DefinitionGeneration(definition, config.profile(definition.id()), config, samples, generationOutput).generate();
-                    if (!statementSelections.containsKey(definition.id())) registerQuota(definition, config, samples, requests);
+                    // 单条定义依次完成：准备显式/采样场景 → 绑定候选 → 源侧探测 → 保留查询或选择 DML。
+                    if (!definition.original().containsKey("inputError")) {
+                        GeneratorConfig effective = config;
+                        boolean variantsOnly = StrUtil.isBlank(definition.parameterizedSql()) && StrUtil.isBlank(definition.template())
+                                && definition.original().get("variants") instanceof List<?> variants && !variants.isEmpty();
+                        if (!variantsOnly) {
+                            try {
+                                new DefinitionGeneration(definition, config.profile(definition), effective, samples, generationOutput).generate();
+                            } catch (IllegalArgumentException invalidProfile) {
+                                ExtractionCatalog.diagnostic(diagnostics, definition, "INPUT_GAP", safeMessage(invalidProfile));
+                                Map<String, Object> diagnostic = diagnostics.get(diagnostics.size() - 1);
+                                diagnostic.put("location", "TOP_LEVEL");
+                                diagnostic.put("querySql", definition.parameterizedSql());
+                            }
+                        }
+                        generateExplicitVariants(definition, samples);
+                        // 原模板或显式场景未生成的提取结构逐个补齐，不能因同定义已有首例而漏掉变体。
+                        generateMissingStructures(definition, effective, samples);
+                        generateFalsePredicates(definition, samples);
+                    }
+                    if (++processed % 100 == 0 || processed == definitions.size()) {
+                        System.out.println("生成进度：已处理 " + processed + "/" + definitions.size()
+                                + " 个定义，累计候选 " + candidates.size() + " 条，诊断 " + diagnostics.size() + " 条");
+                    }
                 }
-                // 真实采样可能产生多组候选；最后再按配额选择，采样行数不等于交付用例数。
-                selected = select(candidates, config, diagnostics, quotas, requests);
+                // 查询与 DML 候选全部保留；采样行数不等于交付用例数。
+                selected = candidates.values().stream().sorted(Comparator.comparingInt((Candidate candidate) -> candidate.operation.equals("SELECT") ? ScenarioSelection.sourceRank(candidate.sources) : 1).reversed().thenComparing(Candidate::id)).toList();
+                // 结构补齐后重新汇总查询定义，避免最后一个变体覆盖整条定义的统计。
+                for (var definition : definitions) {
+                    if (!queryDefinition(definition)) continue;
+                    List<Candidate> exported = selected.stream().filter(candidate -> candidate.operation.equals("SELECT")
+                            && candidate.sources.stream().anyMatch(source -> diagnosticApplies(definition.reference(), source))).toList();
+                    if (definition.sourceType().equals("XML")) xmlCounts.put(definition.id(), exported.size());
+                    Map<String, Object> selection = new LinkedHashMap<>();
+                    if (statementSelections.get(definition.id()) instanceof Map<?, ?> previous) {
+                        previous.forEach((key, value) -> selection.put(String.valueOf(key), value));
+                    }
+                    selection.putAll(ScenarioSelection.selectAll(exported.stream()
+                            .map(candidate -> new ScenarioSelection.Option(candidate.id, candidate.structure, candidate.sources)).toList()).report());
+                    statementSelections.put(definition.id(), selection);
+                }
                 // 最终源侧探测也可能产生缺口；定义报告应包含选择之后新增的诊断。
                 for (var statement : statementSelections.entrySet()) {
                     @SuppressWarnings("unchecked") Map<String, Object> selection = (Map<String, Object>) statement.getValue();
@@ -152,41 +193,211 @@ public final class ManifestGeneration {
             return new GeneratedSelection(selected, sampling);
         }
 
-        /** 输出阶段：写出并回读校验清单，汇总覆盖报告；失败保留诊断且不交付成功标记。 */
+        /** 变体自带参数时逐项生成，即使其 SQL 结构与顶层或其他变体相同也不省略。 */
+        private void generateExplicitVariants(ExtractionCatalog.Definition definition, JdbcSamples samples) {
+            if (!(definition.original().get("variants") instanceof List<?> variants)) return;
+            for (int i = 0; i < variants.size(); i++) {
+                if (!(variants.get(i) instanceof Map<?, ?> variant) || !(variant.get("parameterizedSql") instanceof String sql)
+                        || StrUtil.isBlank(sql) || !variant.containsKey("parameters") && !variant.containsKey("generation")) continue;
+                JSONObject original = new JSONObject(definition.original());
+                original.remove("variants"); original.remove("parameters"); original.remove("generation");
+                original.remove("parameterPaths");
+                if (variant.containsKey("parameterPaths")) original.put("parameterPaths", variant.get("parameterPaths"));
+                for (String field : List.of("parameters", "generation")) if (variant.containsKey(field)) original.put(field, variant.get(field));
+                original.put("coverageSql", sql);
+                original.put("variantLocation", "VARIANT_" + (i + 1));
+                var fixed = new ExtractionCatalog.Definition(definition.id(), definition.sourceType(), definition.source(),
+                        definition.databaseId(), null, sql, definition.status(), original);
+                int before = diagnostics.size();
+                try {
+                    if (queryDefinition(definition) && !SqlShape.analyze(sql).operation().equals("SELECT")) {
+                        throw new IllegalArgumentException("查询定义中的提取变体不是 SELECT，未执行写入");
+                    }
+                    new DefinitionGeneration(fixed, config.profile(fixed), config, samples, generationOutput).generate();
+                } catch (IllegalArgumentException failure) {
+                    ExtractionCatalog.diagnostic(diagnostics, fixed, "INPUT_GAP", safeMessage(failure));
+                }
+                for (int j = before; j < diagnostics.size(); j++) {
+                    Map<String, Object> diagnostic = new LinkedHashMap<>(diagnostics.get(j));
+                    diagnostic.put("querySql", sql);
+                    diagnostic.put("location", "VARIANT_" + (i + 1));
+                    diagnostics.set(j, diagnostic);
+                }
+            }
+        }
+
+        /** 对照有限的提取清单逐 SQL 补齐；固定参数只绑定原顶层 SQL，不跨变体猜测复用。 */
+        private void generateMissingStructures(ExtractionCatalog.Definition definition, GeneratorConfig effective,
+                                               JdbcSamples samples) {
+            for (String sql : extractedQueries(definition).keySet()) {
+                // DML 顶层已按显式场景或自动策略尝试，不用另一组自动参数覆盖失败的显式输入。
+                if (!queryDefinition(definition) && Objects.equals(sql, definition.parameterizedSql())) continue;
+                if (hasQuery(candidates.values(), definition, sql)) continue;
+                try {
+                    if (queryDefinition(definition) && !SqlShape.analyze(sql).operation().equals("SELECT")) {
+                        ExtractionCatalog.diagnostic(diagnostics, definition, "QUERY_OPERATION_MISMATCH", "查询定义中的提取变体不是 SELECT，未执行写入");
+                        continue;
+                    }
+                } catch (IllegalArgumentException error) {
+                    ExtractionCatalog.diagnostic(diagnostics, definition, "INVALID_SQL_STRUCTURE", safeMessage(error));
+                    continue;
+                }
+                JSONObject original = new JSONObject(definition.original());
+                original.remove("variants");
+                original.remove("generation");
+                original.remove("parameters");
+                original.remove("parameterPaths");
+                try {
+                    original.put("parameterPaths", ProjectionParameters.paths(definition, sql));
+                } catch (IllegalArgumentException invalidPaths) {
+                    ExtractionCatalog.diagnostic(diagnostics, definition, "INPUT_GAP", safeMessage(invalidPaths));
+                    diagnostics.get(diagnostics.size() - 1).put("querySql", sql);
+                    continue;
+                }
+                if (definition.original().get("variants") instanceof List<?> variants) {
+                    for (Object raw : variants) if (raw instanceof Map<?, ?> variant && Objects.equals(sql, variant.get("parameterizedSql"))) {
+                        for (String field : List.of("parameters", "generation")) if (variant.containsKey(field)) original.put(field, variant.get(field));
+                        break;
+                    }
+                }
+                original.put("coverageSql", sql);
+                var fixed = new ExtractionCatalog.Definition(definition.id(), definition.sourceType(), definition.source(),
+                        definition.databaseId(), null, sql, definition.status(), original);
+                int before = diagnostics.size();
+                try {
+                    new DefinitionGeneration(fixed, config.profile(fixed), effective, samples, generationOutput).generate();
+                } catch (IllegalArgumentException invalidProfile) {
+                    ExtractionCatalog.diagnostic(diagnostics, fixed, "INPUT_GAP", safeMessage(invalidProfile));
+                }
+                for (int i = before; i < diagnostics.size(); i++) {
+                    Map<String, Object> diagnostic = new LinkedHashMap<>(diagnostics.get(i));
+                    diagnostic.putIfAbsent("querySql", sql);
+                    diagnostics.set(i, diagnostic);
+                }
+            }
+        }
+
+        /** 正常绑定未覆盖的查询结构，以条件置假继续验证；原 SQL 身份与替换证据随清单保留。 */
+        private void generateFalsePredicates(ExtractionCatalog.Definition definition, JdbcSamples samples) {
+            if (!queryDefinition(definition)) return;
+            for (String sql : extractedQueries(definition).keySet()) {
+                if (hasQuery(candidates.values(), definition, sql)) continue;
+                try {
+                    if (SqlShape.countParameters(sql) == 0) continue;
+                    FalsePredicateFallback.Result fallback;
+                    ProjectionParameters.Result binding = new ProjectionParameters.Result(Map.of(), "");
+                    try {
+                        fallback = FalsePredicateFallback.rewrite(sql);
+                    } catch (IllegalArgumentException unbound) {
+                        // 普通条件置假仍有问号时，再恢复 SELECT 参数；解析错误保持原有失败边界。
+                        if (!unbound.getMessage().contains("非条件位置")) throw unbound;
+                        try {
+                            binding = ProjectionParameters.resolve(sql, ProjectionParameters.paths(definition, sql), samples);
+                            fallback = FalsePredicateFallback.rewrite(sql, binding.parameters().keySet());
+                        } catch (Exception unresolved) {
+                            throw new IllegalArgumentException(unbound.getMessage() + "；" + safeMessage(unresolved));
+                        }
+                    }
+                    SqlShape.Shape shape = SqlShape.analyze(fallback.sql());
+                    String key = JsonSupport.hash("PREDICATE_FALSE\n" + JSON.toJSONString(definition.reference()) + "\n" + sql);
+                    String id = "select.fallback." + key;
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    List<QueryParameter> parameters = new ArrayList<>();
+                    for (int index : fallback.parameterIndexes()) parameters.add(binding.parameters().get(index));
+                    entry.put("id", id); entry.put("sql", fallback.sql());
+                    entry.put("parameters", parameters.stream().map(ParameterCodec::encode).toList());
+                    Map<String, Object> evidence = new LinkedHashMap<>(fallback.evidence());
+                    List<String> reasons = diagnostics.stream().filter(diagnostic -> diagnosticApplies(definition.reference(), diagnostic))
+                            .filter(diagnostic -> !diagnostic.containsKey("querySql") || Objects.equals(sql, diagnostic.get("querySql")))
+                            .map(diagnostic -> diagnostic.get("code") + "：" + diagnostic.get("message")).distinct().toList();
+                    evidence.put("reason", fallback.evidence().get("reason")
+                            + (binding.evidence().isEmpty() ? "" : "；保留参数依据：" + binding.evidence())
+                            + (reasons.isEmpty() ? "" : "；原生成原因：" + String.join("；", reasons)));
+                    entry.put("parameterFallback", evidence);
+                    candidates.put(key, new Candidate(key, id, "SELECT", "UNRESOLVED:" + shape.table(), shape.fingerprint(), queryStructure(sql),
+                            true, entry, new ArrayList<>(List.of(new LinkedHashMap<>(definition.reference())))));
+                } catch (IllegalArgumentException error) {
+                    ExtractionCatalog.diagnostic(diagnostics, definition, "PARAMETER_FALLBACK_UNAVAILABLE", safeMessage(error));
+                    diagnostics.get(diagnostics.size() - 1).put("querySql", sql);
+                }
+            }
+        }
+
+        /** 输出阶段：写出并回读校验清单，汇总生成失败原因；失败保留诊断且不交付成功标记。 */
         private Result writeOutput(GeneratedSelection generated) throws Exception {
             List<Candidate> selected = generated.selected();
             Map<String, Object> sampling = generated.sampling();
             List<Map<String, Object>> queries = selected.stream().filter(c -> c.operation.equals("SELECT")).map(Candidate::entry).toList();
+            List<Map<String, Object>> generationIssues = queryGenerationIssues(catalog.definitions(), selected, diagnostics);
             List<Map<String, Object>> cases = selected.stream().filter(c -> !c.operation.equals("SELECT")).map(Candidate::entry).toList();
             Files.createDirectories(config.output());
             Path output = Files.createTempDirectory(config.output(), "run-");
             try {
-                Path queryFile = output.resolve("queries.json");
-                Path caseFile = output.resolve("dml-cases.json");
-                JsonSupport.write(queryFile, Map.of("queries", queries));
+                Path queryFile = output.resolve("querys.json");
+                Path caseFile = output.resolve("dml-case.json");
+                JsonSupport.write(queryFile, Map.of("queries", queries, "generationIssues", generationIssues));
                 JsonSupport.write(caseFile, Map.of("cases", cases));
                 var queryRead = new QueryManifestReader().read(queryFile);
                 var dmlRead = new DmlManifestReader().read(caseFile);
-                if (!queryRead.issues().isEmpty() || !dmlRead.issues().isEmpty()
+                if (queryRead.issues().size() != generationIssues.size() || !dmlRead.issues().isEmpty()
                         || queryRead.queries().size() != queries.size() || dmlRead.cases().size() != cases.size()) {
                     throw new IllegalStateException("产物契约回读未通过，本轮不交付");
                 }
-                // 人工截断允许零条产物；空输入或真实无有效样本仍有缺口，验证器不会运行空批次。
-                boolean limited = diagnostics.stream().anyMatch(d -> GenerationLimit.normal(String.valueOf(d.get("code"))));
-                boolean sourceEmpty = diagnostics.stream().anyMatch(d -> "SOURCE_EMPTY".equals(d.get("code")));
-                boolean incomplete = selected.isEmpty() && !limited && !sourceEmpty
-                        || diagnostics.stream().anyMatch(d -> !normalExclusion(String.valueOf(d.get("code"))));
+                List<Map<String, Object>> errors = new ArrayList<>(generationIssues);
+                for (var definition : definitions) {
+                    if (queryDefinition(definition)) continue;
+                    if (definition.original().containsKey("variants")) {
+                        Object variants = definition.original().get("variants");
+                        if (variants instanceof List<?> list) {
+                            for (int i = 0; i < list.size(); i++) {
+                                if (list.get(i) instanceof Map<?, ?> variant && variant.get("parameterizedSql") instanceof String sql && StrUtil.isNotBlank(sql)) continue;
+                                Map<String, Object> error = new LinkedHashMap<>(definition.reference());
+                                error.put("code", "INVALID_EXTRACTED_SQL");
+                                error.put("location", "VARIANT_" + (i + 1));
+                                error.put("message", "提取变体缺少有效 parameterizedSql，无法生成执行输入");
+                                errors.add(error);
+                            }
+                        } else {
+                            Map<String, Object> error = new LinkedHashMap<>(definition.reference());
+                            error.put("code", "INVALID_EXTRACTED_SQL");
+                            error.put("message", "variants 必须是数组");
+                            errors.add(error);
+                        }
+                    }
+                    boolean exported = selected.stream().anyMatch(candidate -> candidate.sources.stream()
+                            .anyMatch(source -> diagnosticApplies(definition.reference(), source)));
+                    List<String> missing = extractedQueries(definition).keySet().stream().filter(sql -> !hasQuery(selected, definition, sql)).toList();
+                    if (!exported || !missing.isEmpty()) {
+                        Map<String, Object> error = new LinkedHashMap<>(definition.reference());
+                        error.put("code", "GENERATION_FAILED");
+                        error.put("sql", definition.parameterizedSql());
+                        error.put("missingSql", missing);
+                        error.put("message", "输入定义未生成可验证用例");
+                        error.put("diagnostics", diagnostics.stream().filter(d -> diagnosticApplies(definition.reference(), d)).toList());
+                        errors.add(error);
+                    }
+                }
+                // 同一 SQL 会产生多条采样诊断，复用候选已有指纹；缓存仅属于本轮输出。
+                Map<String, String> diagnosticStructures = new LinkedHashMap<>();
+                for (Candidate candidate : selected) {
+                    if (candidate.entry.get("parameterFallback") instanceof Map<?, ?> fallback)
+                        diagnosticStructures.put((String) fallback.get("originalSql"), candidate.originalStructure);
+                }
+                diagnostics.stream().filter(d -> !normalExclusion(String.valueOf(d.get("code")))
+                        && !resolvedByFallback(d, selected, diagnosticStructures)).forEach(errors::add);
+                boolean incomplete = !errors.isEmpty();
                 Map<String, Object> report = new LinkedHashMap<>();
                 report.put("status", incomplete ? "PARTIAL" : "COMPLETE");
                 report.put("generatedAt", Instant.now().toString());
                 report.put("contractVersion", "0.1.0");
                 report.put("inputFingerprint", catalog.fingerprint());
-                report.put("xmlResources", config.xmlResources().evidence());
                 report.put("sampling", sampling);
                 report.put("discoveredDefinitions", catalog.definitions().size());
                 report.put("queryCount", queries.size()); report.put("dmlCaseCount", cases.size());
-                report.put("quotas", quotas); report.put("xmlScenarios", xmlCounts);
-                report.put("maxXmlScenariosPerStatement", config.maxXmlScenarios());
+                report.put("generationIssues", generationIssues);
+                report.put("generationIssueCount", generationIssues.size());
+                report.put("xmlScenarios", xmlCounts);
+                report.put("queryCoverage", "ALL_EXTRACTED_SQL");
                 Map<String, Object> xmlReports = new LinkedHashMap<>();
                 for (var coverage : xmlCoverage.entrySet()) {
                     List<Map<String, Object>> sources = selected.stream().flatMap(candidate -> candidate.sources.stream())
@@ -201,17 +412,16 @@ public final class ManifestGeneration {
                 report.put("skippedQueryCount", skippedQueries.size());
                 report.put("invalidQueries", invalidQueries);
                 report.put("invalidQueryCount", invalidQueries.size());
-                JsonSupport.write(output.resolve("invalid-queries.json"), Map.of("queries", invalidQueries));
                 report.put("entries", selected.stream().map(c -> Map.of("id", c.id, "tableIdentity", c.table,
                         "operation", c.operation, "sources", c.sources)).toList());
                 report.put("diagnostics", diagnostics);
                 report.put("verification", "NOT_EXECUTED");
-                JsonSupport.write(output.resolve("coverage.json"), report);
-                Files.writeString(output.resolve("READY"), "清单格式校验完成；数据库验证尚未执行\n");
-                return new Result(output, queries.size(), cases.size(), incomplete ? 2 : 0);
+                if (incomplete) JsonSupport.write(output.resolve("error.json"), Map.of("status", "PARTIAL",
+                        "queryCount", queries.size(), "dmlCaseCount", cases.size(), "errors", errors));
+                return new Result(output, queries.size(), cases.size(), incomplete ? 2 : 0, report);
             } catch (Exception e) {
-                JsonSupport.write(output.resolve("generation-failure.json"), Map.of("status", "FAILED",
-                        "message", "生成产物未完整校验，请勿作为成功交付输入"));
+                JsonSupport.write(output.resolve("error.json"), Map.of("status", "FAILED", "queryCount", queries.size(),
+                        "dmlCaseCount", cases.size(), "errors", List.of(Map.of("code", "OUTPUT_FAILED", "message", safeMessage(e)))));
                 throw e;
             }
         }
@@ -235,7 +445,7 @@ public final class ManifestGeneration {
 
     /** 单条定义的生成过程；状态仅在本定义内累计，选择完成后再合入整轮候选。 */
     private static final class DefinitionGeneration {
-        /** 被拒绝的场景直接跳过；正常展开为空时仍需检查剩余预算。 */
+        /** 被拒绝场景保留原因，其余场景继续独立生成。 */
         private record ScenarioVariants(boolean skipped, List<Map<String, Object>> values) { }
 
         private final ExtractionCatalog.Definition definition;
@@ -246,7 +456,6 @@ public final class ManifestGeneration {
         private final boolean xml;
         private final Map<String, Candidate> candidates = new LinkedHashMap<>();
         private final Set<String> localKeys = new LinkedHashSet<>();
-        private int additionalCandidates;
         private int attempts;
         private int valid;
         private int rejected;
@@ -269,49 +478,18 @@ public final class ManifestGeneration {
 
         /** 按场景准备、候选生成、源侧观察和选择依次处理；定义级失败保留已生成候选。 */
         private void generate() {
-            if (disabledSimpleOperation()) return;
             try {
                 prepareScenarios();
                 generateCandidates();
                 reportCandidateDiagnostics();
-            } catch (GenerationLimit limit) {
-                ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.getMessage());
             } catch (SQLTimeoutException timeout) {
-                ExtractionCatalog.diagnostic(output.diagnostics, definition, "QUERY_TIMEOUT_LIMIT", "只读查询达到 queryTimeoutSeconds 超时预算");
+                ExtractionCatalog.diagnostic(output.diagnostics, definition, "QUERY_TIMEOUT_LIMIT", "只读数据库操作超时");
             } catch (Exception e) {
                 ExtractionCatalog.diagnostic(output.diagnostics, definition, "INPUT_GAP", safeMessage(e));
             }
-            // 最终源侧探测仍在候选生成的异常处理之外，沿用原来的失败边界。
+            // 源侧观察只增加证据，不按空结果或执行失败删除参数完整的查询。
             if (config.datasource() != null) observeCandidates(candidates.values(), samples, output.diagnostics);
-            int skippedSourceEmpty = removeSourceEmptyCandidates();
-            selectAndPublishCandidates(skippedSourceEmpty);
-        }
-
-        /**
-         * 判断是否在采样前跳过本定义：必须同时满足非 XML 来源、存在 parameterizedSql、
-         * 对应操作的 simpleCaseCounts 数量为 0，以及 SqlShape 能确认它属于简单 SQL。
-         * 满足时记录 DISABLED 并返回 true，调用方直接结束本定义的生成。
-         *
-         * <p>例如配置 {@code "simpleCaseCounts": {"delete": 0}}，对于 GENERATED 来源的
-         * {@code DELETE FROM orders WHERE id = ?}，识别为简单 DELETE 后会跳过。
-         * 如果 delete 为默认值 3，则不会在这里跳过；同一 SQL 若来自 XML，也不会在这里跳过。
-         *
-         * <p>数量为 0 只是必要条件：例如 select 为 0 时，带 JOIN 的复杂查询仍不在此处跳过。
-         * 缺少参数化 SQL 或解析失败的定义继续走后续处理，不将无法识别的结构误报为正常禁用。
-         */
-        private boolean disabledSimpleOperation() {
-            if (!xml && definition.parameterizedSql() != null) {
-                String op = definition.parameterizedSql().stripLeading().split("\\s+", 2)[0].toUpperCase(Locale.ROOT);
-                if (config.counts().forOperation(op) == 0) {
-                    try {
-                        if (SqlShape.analyze(definition.parameterizedSql()).simple()) {
-                            ExtractionCatalog.diagnostic(output.diagnostics, definition, "DISABLED", "简单操作类别已禁用");
-                            return true;
-                        }
-                    } catch (IllegalArgumentException ignored) { /* 未支持结构继续报告缺口，不能误归为简单 SQL。 */ }
-                }
-            }
-            return false;
+            selectAndPublishCandidates();
         }
 
         /** 准备显式场景与模板；没有显式场景时才进入自动采样。 */
@@ -324,7 +502,7 @@ public final class ManifestGeneration {
             plan = null;
             if (!explicitFixed && !extractedFixed) {
                 try {
-                    plan = TemplateEngine.plan(definition, config.xmlResources());
+                    plan = TemplateEngine.plan(definition, config.xmlResources(definition));
                 } catch (Exception e) {
                     if (scenarios.isEmpty()) throw e;
                     ExtractionCatalog.diagnostic(output.diagnostics, definition, "INPUT_GAP", safeMessage(e));
@@ -339,7 +517,7 @@ public final class ManifestGeneration {
         /**
          * 真实数据采样的分流入口：按输入形态选择采样器，返回可供候选求值的场景列表。
          * 场景使用 values 表达参数路径及类型化值，或使用 parameters 表达按问号顺序排列的参数。
-         * 各采样器通过 JdbcSamples 只读访问源库；预算截断和无法恢复的参数来源分别记录，不伪造值补齐。
+         * 各采样器通过 JdbcSamples 只读访问源库；无法恢复的参数来源逐项记录，不伪造值补齐。
          */
         private List<JSONObject> sampleScenarios(boolean extractedFixed) throws Exception {
             if (extractedFixed) {
@@ -362,14 +540,14 @@ public final class ManifestGeneration {
             return sampleTableScenarios();
         }
 
-        /** 按已展开 SQL 采样，记录结构缺口、预算及各结构的源侧空结果。 */
+        /** 按已展开 SQL 采样，记录结构缺口及各结构的源侧空结果。 */
         private List<JSONObject> sampleExpandedScenarios() throws Exception {
             if (!profile.bindings().isEmpty()) throw new IllegalArgumentException("已展开 SQL 不重放原参数路径，请使用自动列采样或显式固定 JDBC 参数");
             // MP/Wrapper 等已展开结构直接按最终 SQL 及变体恢复占位符参数，不重建业务 Wrapper 对象。
             var expanded = ExpandedSqlSamples.generate(definition, profile, config, samples);
             output.autoSampling.put(definition.id(), expanded.evidence());
             recordInvalidQueries(definition, expanded.evidence(), output.invalidQueries, output.diagnostics);
-            for (GenerationLimit limit : expanded.limits()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.getMessage());
+            for (SamplingIssue limit : expanded.issues()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.message());
             for (String gap : expanded.gaps()) ExtractionCatalog.diagnostic(output.diagnostics, definition, "EXTRACTED_SQL_GAP", gap);
             if (expanded.evidence().get("sourceEmptyStructures") instanceof List<?> emptyStructures) {
                 for (Object raw : emptyStructures) {
@@ -387,8 +565,7 @@ public final class ManifestGeneration {
             var automatic = AutomaticQuerySamples.generate(definition, plan, profile, config, samples);
             output.autoSampling.put(definition.id(), automatic.evidence());
             recordInvalidQueries(definition, automatic.evidence(), output.invalidQueries, output.diagnostics);
-            recordStructureLimit(output.diagnostics, definition, automatic.evidence());
-            for (GenerationLimit limit : automatic.limits()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.getMessage());
+            for (SamplingIssue limit : automatic.issues()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.message());
             for (String gap : automatic.gaps()) ExtractionCatalog.diagnostic(output.diagnostics, definition, "AUTO_SAMPLING_GAP", gap);
             if ("EMPTY".equals(automatic.evidence().get("sourceDataStatus"))) {
                 skipEmptySampling(definition, definition.parameterizedSql(), automatic.evidence(), output.diagnostics, output.skippedQueries);
@@ -396,13 +573,12 @@ public final class ManifestGeneration {
             return automatic.scenarios();
         }
 
-        /** 只读准备 DML 参数场景，汇总结构限制、预算和写入参数缺口。 */
+        /** 只读准备 DML 参数场景，汇总结构限制和写入参数缺口。 */
         private List<JSONObject> sampleDmlScenarios() throws Exception {
             // 写入场景也只读取已有数据，推导定位键和写入参数；生成阶段不试执行 INSERT/UPDATE/DELETE。
             var automatic = AutomaticDmlSamples.generate(plan, profile, config, samples);
             output.autoSampling.put(definition.id(), automatic.evidence());
-            recordStructureLimit(output.diagnostics, definition, automatic.evidence());
-            for (GenerationLimit limit : automatic.limits()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.getMessage());
+            for (SamplingIssue limit : automatic.issues()) ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.message());
             for (String gap : automatic.gaps()) ExtractionCatalog.diagnostic(output.diagnostics, definition, "AUTO_DML_GAP", gap);
             return automatic.scenarios();
         }
@@ -423,15 +599,16 @@ public final class ManifestGeneration {
                 skipEmptySampling(definition, definition.parameterizedSql(), Map.of("scope", "SOURCE_TABLE_SAMPLE",
                         "tableIdentity", table.identity(), "sampleRows", 0, "sourceDataStatus", "EMPTY"), output.diagnostics, output.skippedQueries);
             }
+            Set<Object> represented = new LinkedHashSet<>();
+            TemplateEngine.Binder binder = new TemplateEngine.Binder(plan);
             for (Map<String, QueryParameter> row : fixedRows) {
                 JSONObject scenario = new JSONObject();
                 JSONObject values = new JSONObject();
-                // 标量参数取当前行；集合参数取本批样本中对应列的去重值，供 foreach 等结构使用。
+                // 每种实际结构与参数语义保留代表行；集合先提供单元素语义。
                 for (var binding : bindings.entrySet()) {
                     QueryParameter value = row.get(DmlGenerator.column(table, binding.getValue()));
                     values.put(binding.getKey(), plan.collections().contains(binding.getKey())
-                            ? fixedRows.stream().map(sample -> sample.get(DmlGenerator.column(table, binding.getValue())))
-                            .distinct().map(ParameterCodec::encode).toList() : ParameterCodec.encode(value));
+                            ? List.of(ParameterCodec.encode(value)) : ParameterCodec.encode(value));
                 }
                 for (var write : ParameterCodec.values(profile.writeValues()).entrySet()) {
                     // 用户指定的写入值覆盖对应参数路径上的采样值。
@@ -440,10 +617,33 @@ public final class ManifestGeneration {
                     }
                 }
                 // 无原参数路径时按 ? 的位置输出 parameters；有路径时输出 values，稍后由模板引擎绑定。
+                TemplateEngine.Bound actual;
                 if (plan.paths().isEmpty()) {
-                    scenario.put("parameters", fixedSqlParameters(table, row).stream().map(ParameterCodec::encode).toList());
-                } else scenario.put("values", values);
+                    List<QueryParameter> parameters = fixedSqlParameters(table, row);
+                    actual = new TemplateEngine.Bound(definition.parameterizedSql(), parameters);
+                    scenario.put("parameters", parameters.stream().map(ParameterCodec::encode).toList());
+                } else {
+                    actual = binder.bind(ParameterCodec.values(values));
+                    scenario.put("values", values);
+                }
+                if (!represented.add(List.of(actual.sql(), RepresentativeSamples.signature(actual.parameters())))) continue;
                 sampled.add(scenario);
+                // MULTIPLE 用两个不同真实值表达，其他绑定列必须来自相同关联条件。
+                for (var binding : bindings.entrySet()) {
+                    if (!plan.collections().contains(binding.getKey())) continue;
+                    String column = DmlGenerator.column(table, binding.getValue());
+                    for (Map<String, QueryParameter> other : fixedRows) {
+                        if (Objects.equals(row.get(column), other.get(column))) continue;
+                        boolean compatible = bindings.entrySet().stream().filter(entry -> !entry.getKey().equals(binding.getKey()))
+                                .allMatch(entry -> Objects.equals(row.get(DmlGenerator.column(table, entry.getValue())),
+                                        other.get(DmlGenerator.column(table, entry.getValue()))));
+                        if (!compatible) continue;
+                        JSONObject multiple = new JSONObject(values);
+                        multiple.put(binding.getKey(), List.of(ParameterCodec.encode(row.get(column)), ParameterCodec.encode(other.get(column))));
+                        sampled.add(new JSONObject(Map.of("values", multiple)));
+                        break;
+                    }
+                }
             }
             if (sampled.isEmpty()) throw new IllegalArgumentException("采样未取得有效记录");
             return sampled;
@@ -472,44 +672,41 @@ public final class ManifestGeneration {
             return parameters;
         }
 
-        /** 依次展开场景并累计求值预算；达到全局预算仅结束当前定义的后续探索。 */
-        private void generateCandidates() throws Exception {
+        /** 逐场景处理并定位失败；显式输入的失败不能被同 SQL 的其他成功场景掩盖。 */
+        private void generateCandidates() {
             int processedScenarios = 0;
             for (JSONObject scenario : scenarios) {
                 processedScenarios++;
-                String scenarioName = JsonSupport.optional(scenario, "name", "scenario-" + processedScenarios);
-                Map<String, Object> originalValues = scenario.containsKey("values")
-                        ? ParameterCodec.values(JsonSupport.object(scenario.get("values"), "values")) : Map.of();
-                ScenarioVariants variants = expandScenario(scenario);
-                if (variants.skipped()) continue;
-                evaluateScenarioVariants(scenario, scenarioName, originalValues, variants.values());
-
-                boolean attemptsExhausted = attempts >= config.maxAttempts();
-                boolean candidatesExhausted = output.sharedCandidates.size() + additionalCandidates
-                        >= config.maxGeneratedCases();
-                boolean hasRemainingScenarios = processedScenarios < scenarios.size();
-                if (attemptsExhausted || candidatesExhausted) {
-                    // 当前场景处理后耗尽预算时停止；仅在还有未处理场景时追加截断说明。
-                    if (hasRemainingScenarios) {
-                        ExtractionCatalog.diagnostic(output.diagnostics, definition,
-                                attemptsExhausted ? "ATTEMPT_LIMIT" : "GLOBAL_LIMIT",
-                                "剩余显式/采样场景未继续生成，探索或全局预算已达到");
+                String scenarioName = "scenario-" + processedScenarios;
+                int before = output.diagnostics.size();
+                try {
+                    scenarioName = JsonSupport.optional(scenario, "name", scenarioName);
+                    Map<String, Object> originalValues = scenario.containsKey("values")
+                            ? ParameterCodec.values(JsonSupport.object(scenario.get("values"), "values")) : Map.of();
+                    ScenarioVariants variants = expandScenario(scenario);
+                    if (!variants.skipped()) evaluateScenarioVariants(scenario, scenarioName, originalValues, variants.values());
+                } catch (Exception error) {
+                    ExtractionCatalog.diagnostic(output.diagnostics, definition, "INPUT_GAP", safeMessage(error));
+                }
+                if (!profile.scenarios().isEmpty()) {
+                    for (int index = before; index < output.diagnostics.size(); index++) {
+                        Map<String, Object> diagnostic = output.diagnostics.get(index);
+                        diagnostic.put("explicitScenario", true);
+                        diagnostic.put("scenarioName", scenarioName);
+                        diagnostic.put("scenarioLocation", "SCENARIO_" + processedScenarios);
+                        diagnostic.putIfAbsent("querySql", scenario.getOrDefault("extractedSql", definition.parameterizedSql()));
                     }
-                    break;
                 }
             }
         }
 
-        /** 按原顺序求值当前场景的参数变体；先累计尝试次数，超出预算或无法接纳更多候选时结束本循环。 */
+        /** 按原顺序求值当前场景的全部参数变体，累计实际尝试次数。 */
         private void evaluateScenarioVariants(JSONObject scenario, String scenarioName,
                                               Map<String, Object> originalValues,
                                               List<Map<String, Object>> variants) {
             for (Map<String, Object> values : variants) {
-                if (++attempts > config.maxAttempts()) {
-                    ExtractionCatalog.diagnostic(output.diagnostics, definition, "ATTEMPT_LIMIT", "候选求值预算已用完");
-                    break;
-                }
-                if (!evaluateCandidate(scenario, scenarioName, originalValues, values)) break;
+                attempts++;
+                evaluateCandidate(scenario, scenarioName, originalValues, values);
             }
         }
 
@@ -535,10 +732,8 @@ public final class ManifestGeneration {
                     }
                     if (!JsonSupport.bool(scenario, "expand", true)) variants = List.of(baseline);
                     else {
-                        TemplateEngine.Expansion expansion = TemplateEngine.expand(plan, baseline, Math.max(1, config.maxAttempts() - attempts));
+                        TemplateEngine.Expansion expansion = TemplateEngine.expand(plan, baseline);
                         variants = expansion.scenarios();
-                        if (expansion.truncated()) ExtractionCatalog.diagnostic(output.diagnostics, definition,
-                                "DOMAIN_LIMIT", "有限参数域仍有组合未求值，候选预算已达到");
                     }
                 } else variants = List.of(baseline);
             }
@@ -546,10 +741,10 @@ public final class ManifestGeneration {
         }
 
         /**
-         * 绑定、检查并接纳一个候选，集中处理预算、覆盖事件和失败诊断。
-         * 返回 true 表示继续处理后续候选（不代表当前候选成功）；false 仅表示全局预算要求停止变体循环。
+         * 绑定、检查并接纳一个候选，集中处理覆盖事件和失败诊断。
+         * 当前候选失败记录原因，后续变体继续独立处理。
          */
-        private boolean evaluateCandidate(JSONObject scenario, String scenarioName,
+        private void evaluateCandidate(JSONObject scenario, String scenarioName,
                                           Map<String, Object> originalValues, Map<String, Object> values) {
             List<XmlEvaluation.Event> events = List.of();
             boolean coverageRecorded = false;
@@ -561,40 +756,26 @@ public final class ManifestGeneration {
                 if (invalid != null) {
                     recordInvalidCandidate(bound, invalid);
                     if (trace != null) trace.observe(events, "rejected");
-                    return true;
+                    return;
                 }
 
                 // 构造候选
                 Candidate candidate = buildCandidate(bound, scenario, scenarioName, originalValues, values);
                 // 判断是否是全新的候选
                 Candidate prior = candidates.get(candidate.key);
-                boolean newGlobalCandidate = prior == null && !output.sharedCandidates.containsKey(candidate.key);
-                // 检查全局数量预算
-                boolean globalLimitReached = output.sharedCandidates.size() + additionalCandidates
-                        >= config.maxGeneratedCases();
-                // 满额时，只拒绝新增候选
-                if (newGlobalCandidate && globalLimitReached) {
-                    if (trace != null) trace.observe(events, "excluded");
-                    coverageRecorded = true;
-                    ExtractionCatalog.diagnostic(output.diagnostics, definition, "GLOBAL_LIMIT", "全局候选数量预算已用完");
-                    return false;
-                }
-
                 // 保留原顺序：先统计本定义有效候选并记录覆盖，再合并到本定义候选池。
                 if (localKeys.add(candidate.key)) valid++;
                 if (trace != null) trace.observe(events, "generated");
                 coverageRecorded = true;
                 mergeCandidate(candidate, prior);
-            } catch (GenerationLimit limit) {
-                if (trace != null && !coverageRecorded) trace.observe(events, "excluded");
-                ExtractionCatalog.diagnostic(output.diagnostics, definition, limit.code(), limit.getMessage());
             } catch (SQLTimeoutException timeout) {
                 if (trace != null && !coverageRecorded) trace.observe(events, "excluded");
-                ExtractionCatalog.diagnostic(output.diagnostics, definition, "QUERY_TIMEOUT_LIMIT", "只读查询达到 queryTimeoutSeconds 超时预算");
+                ExtractionCatalog.diagnostic(output.diagnostics, definition, "QUERY_TIMEOUT_LIMIT", "只读数据库操作超时");
             } catch (Exception e) {
                 if (e instanceof TemplateEngine.EvaluationFailure failure) events = failure.events();
                 if (trace != null && !coverageRecorded) trace.observe(events, "rejected");
-                if (++rejected <= 16) {
+                {
+                    rejected++;
                     ExtractionCatalog.diagnostic(output.diagnostics, definition,
                             "CANDIDATE_REJECTED", safeMessage(e));
                     Map<String, Object> rejection = output.diagnostics.get(output.diagnostics.size() - 1);
@@ -603,7 +784,6 @@ public final class ManifestGeneration {
                     rejection.put("xmlEvents", XmlCoverage.encode(events));
                 }
             }
-            return true;
         }
 
         /** 固定参数直接配对 SQL；路径参数交给模板引擎求值，结果保留问号和有序参数。 */
@@ -625,10 +805,20 @@ public final class ManifestGeneration {
         private Candidate buildCandidate(TemplateEngine.Bound bound, JSONObject scenario, String scenarioName,
                                          Map<String, Object> originalValues, Map<String, Object> values) throws Exception {
             SqlShape.Shape shape = SqlShape.analyze(bound.sql());
+            if (queryDefinition(definition) && !shape.operation().equals("SELECT")) {
+                throw new IllegalArgumentException("QUERY_OPERATION_MISMATCH：查询定义不能生成写入用例");
+            }
             if (bound.parameters().size() != shape.parameterCount()) throw new IllegalArgumentException("占位符数量不匹配");
             String table = shape.table();
-            if (StrUtil.isNotBlank(table) && config.datasource() != null) table = samples.table(table).identity();
-            else table = "UNRESOLVED:" + table;
+            if (StrUtil.isNotBlank(table) && config.datasource() != null) {
+                try { table = samples.table(table).identity(); }
+                catch (Exception error) {
+                    // 查询输入已完整时，源库缺表或元数据失败不阻止交付；由验证器执行并报告。
+                    if (!shape.operation().equals("SELECT")) throw error;
+                    table = "UNRESOLVED:" + table;
+                    ExtractionCatalog.diagnostic(output.diagnostics, definition, "QUERY_METADATA_UNAVAILABLE", safeMessage(error));
+                }
+            } else table = "UNRESOLVED:" + table;
             boolean comprehensive = xml || !shape.simple();
             Map<String, Object> entry = candidateEntry(bound, shape, scenario);
             String key = JsonSupport.hash(shape.operation() + "\n" + table + "\n" + shape.fingerprint()
@@ -636,22 +826,21 @@ public final class ManifestGeneration {
             String id = shape.operation().toLowerCase(Locale.ROOT) + "." + key;
             entry.put("id", id);
             Map<String, Object> reference = candidateReference(scenario, scenarioName, originalValues, values, bound.events());
-            return new Candidate(key, id, shape.operation(), table, shape.fingerprint(), comprehensive,
-                    !comprehensive, entry, new ArrayList<>(List.of(reference)));
+            return new Candidate(key, id, shape.operation(), table, shape.fingerprint(), null, comprehensive,
+                    entry, new ArrayList<>(List.of(reference)));
         }
 
         /** 新增候选时维护全局新增数量；重复候选保留原条目，合并来源和分类标记。 */
         private void mergeCandidate(Candidate candidate, Candidate prior) {
             if (prior == null) {
-                if (!output.sharedCandidates.containsKey(candidate.key)) additionalCandidates++;
                 candidates.put(candidate.key, candidate);
                 return;
             }
             for (Map<String, Object> reference : candidate.sources) {
                 if (!prior.sources.contains(reference)) prior.sources.add(reference);
             }
-            candidates.put(candidate.key, new Candidate(prior.key, prior.id, prior.operation, prior.table, prior.structure,
-                    prior.comprehensive || candidate.comprehensive, prior.simpleSource || candidate.simpleSource,
+            candidates.put(candidate.key, new Candidate(prior.key, prior.id, prior.operation, prior.table, prior.structure, prior.originalStructure,
+                    prior.comprehensive || candidate.comprehensive,
                     prior.entry, prior.sources));
         }
 
@@ -676,6 +865,8 @@ public final class ManifestGeneration {
                                                         Map<String, Object> originalValues, Map<String, Object> values,
                                                         List<XmlEvaluation.Event> events) {
             Map<String, Object> reference = new LinkedHashMap<>(definition.reference());
+            if (definition.original().containsKey("coverageSql")) reference.put("extractedSql", Map.of(
+                    "sqlFingerprint", JsonSupport.hash(definition.original().getString("coverageSql")), "templateReplayed", false));
             if (scenario.containsKey("extractedSqlEvidence")) reference.put("extractedSql", scenario.get("extractedSqlEvidence"));
             reference.put("parameterOrigin", "GENERATED_OR_EXPLICIT");
             if (scenario.containsKey("samplingEvidence")) {
@@ -694,74 +885,42 @@ public final class ManifestGeneration {
 
         /** 候选循环正常结束后补充失败汇总及覆盖缺口；准备阶段异常不进入此步骤。 */
         private void reportCandidateDiagnostics() {
-            if (rejected > 16) ExtractionCatalog.diagnostic(output.diagnostics, definition, "REJECTED_REMAINDER", "另有 " + (rejected - 16) + " 条失败候选，未重复展开诊断");
             if (valid == 0 && output.diagnostics.stream().noneMatch(d -> definition.id().equals(d.get("id"))
-                    && (GenerationLimit.normal(String.valueOf(d.get("code"))) || "SOURCE_EMPTY".equals(d.get("code"))))) {
+                    && ("QUERY_TIMEOUT_LIMIT".equals(d.get("code")) || "SOURCE_EMPTY".equals(d.get("code"))))) {
                 ExtractionCatalog.diagnostic(output.diagnostics, definition, "NO_VALID_SCENARIOS", "没有可导出的有效场景");
             }
             if (explicitFixed && xml) ExtractionCatalog.diagnostic(output.diagnostics, definition, "XML_FIXED_ONLY", "仅重放顶层固定 SQL，不代表 XML 条件已覆盖");
         }
 
-        /** 剔除已成功确认源侧零行的 SELECT，保留跳过记录并更新 XML 覆盖。 */
-        private int removeSourceEmptyCandidates() {
-            // 成功确认源侧零行的候选不进入双库清单；错误、未检查和预算不足的候选继续保留。
-            var iterator = candidates.values().iterator();
-            int skippedSourceEmpty = 0;
-            while (iterator.hasNext()) {
-                Candidate candidate = iterator.next();
-                if (!candidate.operation.equals("SELECT") || candidate.sources.stream().noneMatch(source ->
-                        source.get("sourceObservation") instanceof Map<?, ?> observation && "EMPTY".equals(observation.get("status")))) continue;
-                Map<String, Object> skipped = new LinkedHashMap<>(candidate.entry);
-                skipped.put("disposition", "NO_EXECUTION_REQUIRED");
-                skipped.put("reason", "无需执行 SQL：本轮源侧最终查询已成功确认零行");
-                skipped.put("sources", candidate.sources);
-                output.skippedQueries.add(skipped);
-                output.diagnostics.add(Map.of("code", "SOURCE_EMPTY", "queryId", candidate.id,
-                        "sources", candidate.sources, "message", skipped.get("reason")));
-                XmlCoverage trace = output.xmlCoverage.get(definition.id());
-                if (trace != null) for (var source : candidate.sources) trace.skipSourceEmpty(source);
-                iterator.remove();
-                skippedSourceEmpty++;
-            }
-            return skippedSourceEmpty;
-        }
-
         /** 在定义内选择代表场景，再按原去重规则合入共享候选；诊断与计数顺序保持不变。 */
-        private void selectAndPublishCandidates(int skippedSourceEmpty) {
-            // 先收集预算内有效候选再选择，避免同一结构的前几个样本占满最终名额。
+        private void selectAndPublishCandidates() {
+            // 全部有效候选进入清单，相同执行输入合并来源。
             boolean definitionComprehensive = xml || candidates.values().stream().anyMatch(Candidate::comprehensive);
             List<Candidate> comprehensive = definitionComprehensive ? List.copyOf(candidates.values()) : List.of();
-            ScenarioSelection.Result selection = ScenarioSelection.select(comprehensive.stream().map(candidate -> new ScenarioSelection.Option(
-                    candidate.id, candidate.structure, candidate.sources)).toList(), config.maxXmlScenarios());
+            List<ScenarioSelection.Option> options = comprehensive.stream().map(candidate -> new ScenarioSelection.Option(
+                    candidate.id, candidate.structure, candidate.sources)).toList();
+            ScenarioSelection.Result selection = ScenarioSelection.selectAll(options);
             if (xml || !comprehensive.isEmpty()) {
                 Map<String, Object> selectionReport = new LinkedHashMap<>(selection.report());
                 selectionReport.put("candidateAttempts", attempts);
                 selectionReport.put("rejectedCandidateCount", rejected);
-                selectionReport.put("skippedSourceEmptyCount", skippedSourceEmpty);
                 selectionReport.put("gaps", output.diagnostics.stream().filter(d -> definition.id().equals(d.get("id"))
                         && !normalExclusion(String.valueOf(d.get("code")))).map(LinkedHashMap::new).toList());
                 output.statementSelections.put(definition.id(), selectionReport);
             }
-            if (comprehensive.size() > selection.ids().size()) ExtractionCatalog.diagnostic(output.diagnostics, definition, "SCENARIO_LIMIT",
-                    "从 " + comprehensive.size() + " 条有效候选中保留 " + selection.ids().size() + " 条代表组合；其余按数量配置排除，不声明组合穷尽");
             if (xml) output.xmlCounts.put(definition.id(), selection.ids().size());
             for (Candidate candidate : candidates.values()) {
-                if (definitionComprehensive && !selection.ids().contains(candidate.id)) {
-                    XmlCoverage trace = output.xmlCoverage.get(definition.id());
-                    if (trace != null) for (var source : candidate.sources) trace.exclude(source);
-                    continue;
-                }
                 if (definitionComprehensive) {
-                    for (var source : candidate.sources) source.put("selectionReason", selectionReason(selection, candidate.id));
-                    candidate = new Candidate(candidate.key, candidate.id, candidate.operation, candidate.table, candidate.structure,
-                            true, false, candidate.entry, candidate.sources);
+                    for (var source : candidate.sources) source.put("selectionReason", "ALL_CANDIDATES");
+                    candidate = new Candidate(candidate.key, candidate.id, candidate.operation, candidate.table, candidate.structure, candidate.originalStructure,
+                            true, candidate.entry, candidate.sources);
                 }
                 Candidate prior = output.sharedCandidates.get(candidate.key);
                 if (prior == null) output.sharedCandidates.put(candidate.key, candidate);
                 else {
                     for (var source : candidate.sources) if (!prior.sources.contains(source)) prior.sources.add(source);
-                    output.sharedCandidates.put(candidate.key, new Candidate(prior.key, prior.id, prior.operation, prior.table, prior.structure,
-                            prior.comprehensive || candidate.comprehensive, prior.simpleSource || candidate.simpleSource,
+                    output.sharedCandidates.put(candidate.key, new Candidate(prior.key, prior.id, prior.operation, prior.table, prior.structure, prior.originalStructure,
+                            prior.comprehensive || candidate.comprehensive,
                             prior.entry, prior.sources));
                 }
             }
@@ -769,19 +928,19 @@ public final class ManifestGeneration {
 
     }
 
-    /** 原表或辅助查询确认为空时仅保存跳过证据，不虚构参数；源码 SQL 与提取清单保持原样。 */
+    /** 原表或辅助查询为空且参数缺失时保存未生成证据，不虚构参数或宣称无需验证。 */
     private static void skipEmptySampling(ExtractionCatalog.Definition definition, String sql, Object sampling,
                                            List<Map<String, Object>> diagnostics, List<Map<String, Object>> skippedQueries) {
         Map<String, Object> skipped = new LinkedHashMap<>(definition.reference());
         skipped.put("sql", sql); skipped.put("parameterState", "NOT_SAMPLED");
-        skipped.put("disposition", "NO_EXECUTION_REQUIRED");
-        skipped.put("reason", "无需执行 SQL：本轮源侧只读取样已成功确认零行");
+        skipped.put("disposition", "NOT_GENERATED");
+        skipped.put("reason", "源侧取样为空，无法恢复完整参数；需要提供显式参数后验证");
         skipped.put("sources", List.of(definition.reference())); skipped.put("sourceSampling", sampling);
         skippedQueries.add(skipped);
         ExtractionCatalog.diagnostic(diagnostics, definition, "SOURCE_EMPTY", (String) skipped.get("reason"));
     }
 
-    /** 探测所有预算内候选再选择；源侧失败与读取预算独立报告，不将其视为空或双库验证通过。 */
+    /** 探测所有候选；源侧失败独立报告，不将其视为空或双库验证通过。 */
     private static void observeCandidates(Iterable<Candidate> candidates, JdbcSamples samples, List<Map<String, Object>> diagnostics) {
         for (Candidate candidate : candidates) if (candidate.operation.equals("SELECT")) {
             List<QueryParameter> parameters = ((List<?>) candidate.entry.get("parameters")).stream().map(ParameterCodec::parameter).toList();
@@ -795,12 +954,149 @@ public final class ManifestGeneration {
         }
     }
 
-    private static String selectionReason(ScenarioSelection.Result selection, String id) {
-        for (Object raw : (List<?>) selection.report().get("candidates")) {
-            Map<?, ?> decision = (Map<?, ?>) raw;
-            if (id.equals(decision.get("id"))) return (String) decision.get("reason");
+    /** 识别提取到的查询定义；即使 SQL 无法解析，也必须把生成缺口带入报告。 */
+    private static boolean queryDefinition(ExtractionCatalog.Definition definition) {
+        List<String> texts = new ArrayList<>();
+        texts.add(definition.parameterizedSql());
+        texts.add(definition.template());
+        if (definition.original().get("variants") instanceof List<?> variants) {
+            for (Object raw : variants) if (raw instanceof Map<?, ?> variant && variant.get("parameterizedSql") instanceof String sql) {
+                texts.add(sql);
+            }
         }
-        throw new IllegalStateException("入选候选缺少选择依据");
+        for (String text : texts) {
+            if (text == null) continue;
+            if (text.stripLeading().matches("(?is)^<select(?:\\s|>).*")) return true;
+            String sql = text.replaceAll("(?s)/\\*.*?\\*/", " ")
+                    .replaceAll("(?m)^\\s*(?:--|#)[^\\r\\n]*", " ")
+                    .replaceAll("<[^>]*>", " ").stripLeading();
+            if (sql.matches("(?is)^(SELECT|WITH)\\b.*")) return true;
+        }
+        return false;
+    }
+
+    /** 枚举提取阶段已有的顶层查询和变体；只做去重，不重新假设业务条件可达性。 */
+    private static Map<String, List<String>> extractedQueries(ExtractionCatalog.Definition definition) {
+        Map<String, List<String>> inputs = new LinkedHashMap<>();
+        if (StrUtil.isNotBlank(definition.parameterizedSql())) {
+            inputs.computeIfAbsent(definition.parameterizedSql(), ignored -> new ArrayList<>()).add("TOP_LEVEL");
+        }
+        if (definition.original().get("variants") instanceof List<?> variants) {
+            for (int i = 0; i < variants.size(); i++) {
+                if (variants.get(i) instanceof Map<?, ?> variant && variant.get("parameterizedSql") instanceof String sql
+                        && StrUtil.isNotBlank(sql)) inputs.computeIfAbsent(sql, ignored -> new ArrayList<>()).add("VARIANT_" + (i + 1));
+            }
+        }
+        return inputs;
+    }
+
+    /** 参数化 SQL 按解析后的结构比较，格式差异不产生重复缺口；无法解析的 SQL 只按原文核对。 */
+    private static String queryStructure(String sql) {
+        try { return SqlShape.analyze(sql).fingerprint(); }
+        catch (IllegalArgumentException error) { return sql; }
+    }
+
+    private static boolean hasQuery(Iterable<Candidate> candidates, ExtractionCatalog.Definition definition, String sql) {
+        String structure = sql == null ? null : queryStructure(sql);
+        for (Candidate candidate : candidates) {
+            if ((structure == null || structure.equals(candidate.structure)
+                    || structure.equals(candidate.originalStructure))
+                    && candidate.sources.stream().anyMatch(source -> diagnosticApplies(definition.reference(), source))) return true;
+        }
+        return false;
+    }
+
+    /** 已由条件置假恢复的自动采样失败保留在替换说明中，不再作为未生成错误重复上报。 */
+    private static boolean resolvedByFallback(Map<String, Object> diagnostic, List<Candidate> selected,
+                                              Map<String, String> structures) {
+        if (Boolean.TRUE.equals(diagnostic.get("explicitScenario")) || diagnostic.containsKey("location")
+                || "INVALID_INPUT".equals(diagnostic.get("code"))) return false;
+        String structure = diagnostic.get("querySql") instanceof String sql
+                ? structures.computeIfAbsent(sql, ManifestGeneration::queryStructure) : null;
+        for (Candidate candidate : selected) {
+            if (candidate.originalStructure == null) continue;
+            if (candidate.sources.stream().noneMatch(source -> diagnosticApplies(source, diagnostic))) continue;
+            if (structure != null && !structure.equals(candidate.originalStructure)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /** 每个未生成的提取查询结构均随清单交付问题；部分变体成功不能掩盖其他变体的缺口。 */
+    private static List<Map<String, Object>> queryGenerationIssues(List<ExtractionCatalog.Definition> definitions,
+                                                                  List<Candidate> selected,
+                                                                  List<Map<String, Object>> diagnostics) {
+        Map<String, Map<String, Object>> issues = new LinkedHashMap<>();
+        for (var definition : definitions) {
+            if (!queryDefinition(definition)) continue;
+            Map<String, List<String>> inputs = extractedQueries(definition);
+            Set<String> explicitFailures = appendExplicitQueryFailures(definition, diagnostics, issues);
+            if (definition.original().get("variants") instanceof List<?> variants) {
+                for (int i = 0; i < variants.size(); i++) {
+                    if (variants.get(i) instanceof Map<?, ?> variant && variant.get("parameterizedSql") instanceof String sql
+                            && StrUtil.isNotBlank(sql)) continue;
+                    String location = "VARIANT_" + (i + 1);
+                    String id = definition.id() + ".generation-gap." + JsonSupport.hash(
+                            JSON.toJSONString(new TreeMap<>(definition.reference())) + "\n" + location);
+                    Map<String, Object> issue = new LinkedHashMap<>();
+                    issue.put("id", id);
+                    issue.put("sql", null);
+                    issue.put("message", definition.id() + "（来源：" + definition.source() + "，提取位置：" + location
+                            + "）：INVALID_EXTRACTED_SQL：提取变体缺少有效 parameterizedSql，无法生成执行输入");
+                    issues.putIfAbsent(id, issue);
+                }
+            } else if (definition.original().containsKey("variants")) {
+                String id = definition.id() + ".generation-gap." + JsonSupport.hash(
+                        JSON.toJSONString(new TreeMap<>(definition.reference())) + "\nvariants");
+                issues.put(id, Map.of("id", id, "message", definition.id() + "：INVALID_EXTRACTED_SQL：variants 必须是数组"));
+            }
+            if (inputs.isEmpty()) inputs.put(null, List.of("DEFINITION"));
+            for (var input : inputs.entrySet()) {
+                String sql = input.getKey();
+                if (hasQuery(selected, definition, sql) || explicitFailures.contains(queryStructure(sql))) continue;
+                List<String> reasons = diagnostics.stream().filter(d -> diagnosticApplies(definition.reference(), d))
+                        .filter(d -> !d.containsKey("querySql") || Objects.equals(sql, d.get("querySql")))
+                        .map(d -> d.get("code") + "：" + d.get("message")).distinct().toList();
+                Map<String, Object> issue = new LinkedHashMap<>();
+                String id = definition.id() + ".generation-gap." + JsonSupport.hash(
+                        JSON.toJSONString(new TreeMap<>(definition.reference())) + "\n" + queryStructure(sql));
+                issue.put("id", id);
+                issue.put("sql", sql != null ? sql : definition.template());
+                issue.put("message", definition.id() + "（来源：" + definition.source() + "，databaseId：" + definition.databaseId()
+                        + "，提取位置：" + String.join(",", input.getValue()) + "）："
+                        + (reasons.isEmpty() ? "没有可执行用例，请补充固定参数或可恢复的 SQL" : String.join("；", reasons)));
+                issues.putIfAbsent(id, issue);
+            }
+        }
+        return List.copyOf(issues.values());
+    }
+
+    /** 显式变体及场景按输入位置保留失败，独立于其他参数是否已生成同一 SQL。 */
+    private static Set<String> appendExplicitQueryFailures(ExtractionCatalog.Definition definition,
+                                                           List<Map<String, Object>> diagnostics,
+                                                           Map<String, Map<String, Object>> issues) {
+        Set<String> structures = new LinkedHashSet<>();
+        Set<String> failureCodes = Set.of("INPUT_GAP", "CANDIDATE_REJECTED", "VALUE_CONTEXT_MISSING",
+                "MISSING_CONDITION_VALUES", "INVALID_SQL_STRUCTURE", "QUERY_TIMEOUT_LIMIT");
+        for (Map<String, Object> diagnostic : diagnostics) {
+            if (!diagnosticApplies(definition.reference(), diagnostic) || !failureCodes.contains(diagnostic.get("code"))) continue;
+            if (!Boolean.TRUE.equals(diagnostic.get("explicitScenario")) && !diagnostic.containsKey("location")) continue;
+            String sql = diagnostic.get("querySql") instanceof String text ? text
+                    : definition.parameterizedSql() != null ? definition.parameterizedSql() : definition.template();
+            String location = String.valueOf(diagnostic.getOrDefault("location", "TOP_LEVEL"));
+            String scenario = String.valueOf(diagnostic.getOrDefault("scenarioLocation", ""));
+            String id = definition.id() + ".generation-gap." + JsonSupport.hash(JSON.toJSONString(new TreeMap<>(definition.reference()))
+                    + "\n" + location + "\n" + scenario + "\n" + diagnostic.getOrDefault("scenarioFingerprint", "")
+                    + "\n" + diagnostic.get("code") + "\n" + diagnostic.get("message"));
+            Map<String, Object> issue = new LinkedHashMap<>();
+            issue.put("id", id); issue.put("sql", sql);
+            issue.put("message", definition.id() + "（来源：" + definition.source() + "，提取位置：" + location
+                    + (scenario.isEmpty() ? "" : "，场景：" + scenario + "/" + diagnostic.get("scenarioName")) + "）："
+                    + diagnostic.get("code") + "：" + diagnostic.get("message"));
+            issues.putIfAbsent(id, issue);
+            structures.add(queryStructure(sql));
+        }
+        return structures;
     }
 
     /** 所有输入定义均有去向；按完整来源身份关联，避免同名 XML/databaseId 的排除记录冒充导出。 */
@@ -815,10 +1111,8 @@ public final class ManifestGeneration {
                     .map(record -> String.valueOf(record.get("code"))).distinct().toList();
             Map<String, Object> row = new LinkedHashMap<>(identity);
             row.put("disposition", !exported.isEmpty() ? "EXPORTED" : reasons.stream().anyMatch(code -> Set.of("NOT_SELECTED", "AUXILIARY_STATEMENT", "DISABLED").contains(code))
-                    ? "EXCLUDED" : reasons.contains("SOURCE_EMPTY") && reasons.stream().noneMatch(GenerationLimit::normal)
-                    && reasons.stream().allMatch(ManifestGeneration::normalExclusion)
-                    ? "NO_EXECUTION_REQUIRED" : reasons.stream().allMatch(ManifestGeneration::normalExclusion)
-                    && reasons.stream().anyMatch(GenerationLimit::normal) ? "TRUNCATED" : "NO_VALID_CASES");
+                    ? "EXCLUDED" : queryDefinition(definition) ? "NOT_GENERATED" : reasons.stream().allMatch(ManifestGeneration::normalExclusion)
+                    && reasons.contains("QUERY_TIMEOUT_LIMIT") ? "READ_TIMEOUT" : "NO_VALID_CASES");
             row.put("queryCount", exported.stream().filter(candidate -> candidate.operation.equals("SELECT")).count());
             row.put("dmlCaseCount", exported.stream().filter(candidate -> !candidate.operation.equals("SELECT")).count());
             row.put("exportedIds", exported.stream().map(Candidate::id).sorted().toList()); row.put("diagnosticCodes", reasons); result.add(row);
@@ -843,66 +1137,6 @@ public final class ManifestGeneration {
         return JsonSupport.hash(JSON.toJSONString(encoded, JSONWriter.Feature.WriteMapNullValue));
     }
 
-    private static List<Candidate> select(Map<String, Candidate> candidates, GeneratorConfig config,
-                                          List<Map<String, Object>> diagnostics, List<Map<String, Object>> quotas,
-                                          Map<String, QuotaRequest> requests) {
-        Map<String, List<Candidate>> pools = new TreeMap<>(); List<Candidate> result = new ArrayList<>();
-        for (Candidate candidate : candidates.values()) {
-            if (candidate.comprehensive) result.add(candidate);
-            if (candidate.simpleSource) pools.computeIfAbsent(candidate.table + "\n" + candidate.operation, ignored -> new ArrayList<>()).add(candidate);
-        }
-        for (var pool : pools.entrySet()) {
-            Candidate first = pool.getValue().get(0);
-            int count = config.counts().forOperation(first.operation);
-            List<Candidate> chosen = new ArrayList<>();
-            // 同一配额内先轮转有数据的结构，再补未确认/空结果。
-            for (int rank = 2; rank >= 0 && chosen.size() < count; rank--) {
-                Map<String, List<Candidate>> structures = new TreeMap<>();
-                for (Candidate candidate : pool.getValue().stream().sorted(Comparator.comparing(Candidate::key)).toList()) {
-                    if (!chosen.contains(candidate) && ScenarioSelection.sourceRank(candidate.sources) == rank)
-                        structures.computeIfAbsent(candidate.structure, ignored -> new ArrayList<>()).add(candidate);
-                }
-                for (int round = 0; chosen.size() < count; round++) {
-                    boolean added = false;
-                    for (List<Candidate> group : structures.values()) {
-                        if (round < group.size() && chosen.size() < count) { chosen.add(group.get(round)); added = true; }
-                    }
-                    if (!added) break;
-                }
-            }
-            quotas.add(Map.of("tableIdentity", first.table, "operation", first.operation, "target", count, "actual", chosen.size()));
-            if (chosen.size() < count) diagnostics.add(Map.of("code", "QUOTA_SHORTFALL", "tableIdentity", first.table,
-                    "operation", first.operation, "target", count, "actual", chosen.size(), "message", "有效简单用例不足人工配额，按实际数量交付，不重复凑数"));
-            for (Candidate candidate : chosen) if (!result.contains(candidate)) result.add(candidate);
-            for (Candidate candidate : pool.getValue()) if (!chosen.contains(candidate) && !candidate.comprehensive) {
-                diagnostics.add(Map.of("code", count == 0 ? "DISABLED" : "QUOTA_NOT_SELECTED",
-                        "sources", candidate.sources, "message", "简单用例未进入本轮配额"));
-            }
-        }
-        for (var request : requests.entrySet()) if (!pools.containsKey(request.getKey())) {
-            quotas.add(Map.of("tableIdentity", request.getValue().table, "operation", request.getValue().operation,
-                    "target", request.getValue().target, "actual", 0));
-            if (request.getValue().target > 0) diagnostics.add(Map.of("code", "QUOTA_SHORTFALL", "tableIdentity", request.getValue().table,
-                    "operation", request.getValue().operation, "target", request.getValue().target, "actual", 0,
-                    "message", "有效简单用例不足人工配额，按实际数量交付，不重复凑数"));
-        }
-        return result.stream().sorted(Comparator.comparingInt((Candidate candidate) -> candidate.operation.equals("SELECT")
-                ? ScenarioSelection.sourceRank(candidate.sources) : 1).reversed().thenComparing(Candidate::id)).toList();
-    }
-
-    /** 即使简单操作没有有效候选，也保留可确定的配额目标与零实际数。 */
-    private static void registerQuota(ExtractionCatalog.Definition definition, GeneratorConfig config,
-                                      JdbcSamples samples, Map<String, QuotaRequest> requests) {
-        if (definition.sourceType().equals("XML") || definition.parameterizedSql() == null) return;
-        try {
-            SqlShape.Shape shape = SqlShape.analyze(definition.parameterizedSql());
-            if (!shape.simple()) return;
-            String table = config.datasource() == null ? "UNRESOLVED:" + shape.table() : samples.table(shape.table()).identity();
-            int target = config.counts().forOperation(shape.operation());
-            requests.put(table + "\n" + shape.operation(), new QuotaRequest(table, shape.operation(), target));
-        } catch (Exception ignored) { /* 无法确定身份/语法的原因由生成通道报告，不假设数量池存在。 */ }
-    }
-
     private static Map<String, Object> encodeProbe(DmlCase.Probe probe) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("sql", probe.sql()); result.put("parameters", probe.parameters().stream().map(ParameterCodec::encode).toList());
@@ -918,19 +1152,8 @@ public final class ManifestGeneration {
             return encoded;
         }).toList();
     }
-    /** 查询与 DML 共用结构探索证据；达到人工上限不代表条件或组合穷尽。 */
-    private static void recordStructureLimit(List<Map<String, Object>> diagnostics, ExtractionCatalog.Definition definition,
-                                             Map<String, Object> evidence) {
-        if (evidence.get("seedCoverage") instanceof Map<?, ?> seeds && Boolean.TRUE.equals(seeds.get("truncated"))) {
-            ExtractionCatalog.diagnostic(diagnostics, definition, "STRUCTURE_LIMIT",
-                    "结构探索按 maxCandidateAttempts 截断；预算=" + seeds.get("budget")
-                            + "，实际尝试=" + seeds.get("candidateAttempts") + "；未观察路径见 seedCoverage，不声明组合穷尽");
-        }
-    }
-
     private static boolean normalExclusion(String code) {
-        return GenerationLimit.normal(code) || List.of("NOT_SELECTED", "AUXILIARY_STATEMENT", "DISABLED",
-                "QUOTA_NOT_SELECTED", "SOURCE_EMPTY").contains(code);
+        return "QUERY_TIMEOUT_LIMIT".equals(code) || List.of("SOURCE_EMPTY", "QUERY_OBSERVATION_GAP", "QUERY_METADATA_UNAVAILABLE").contains(code);
     }
     private static String safeMessage(Exception e) {
         if (e instanceof SQLException sql) return "只读数据库操作失败；SQLState=" + sql.getSQLState();

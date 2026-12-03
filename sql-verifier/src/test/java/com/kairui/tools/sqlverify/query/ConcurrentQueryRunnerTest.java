@@ -40,7 +40,7 @@ class ConcurrentQueryRunnerTest {
 
     private VerificationConfig config(int concurrency) {
         String name = UUID.randomUUID().toString();
-        return new VerificationConfig(directory, directory, 30, 5, 1024 * 1024, List.of(),
+        return new VerificationConfig(directory, directory, 30, 5, 1024 * 1024,
                 new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:source" + name,
                         "sa", "source-secret", 1000, 5000),
                 new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:target" + name,
@@ -216,8 +216,8 @@ class ConcurrentQueryRunnerTest {
         assertEquals("UNAVAILABLE", side(environments, "source").get("status"));
     }
 
-    /** 允许失效发布前已开始的 q2 成功，发布后的新查询统一未执行。 */
-    @Test void connectionFailurePublishesFirstReasonWithoutRetryingOrChangingStartedEvidence() throws Exception {
+    /** 运行期失效不传播到健康会话；失败 SQL 只执行一次，后续条目继续交给所属会话。 */
+    @Test void runtimeConnectionFailureDoesNotDisableHealthyWorkersOrRetryFailedQuery() throws Exception {
         CountDownLatch failurePersisted = new CountDownLatch(1);
         AtomicInteger sourceExecuted = new AtomicInteger();
         ConcurrentQueryRunner runner = fakeRunner((session, query) -> {
@@ -225,6 +225,7 @@ class ConcurrentQueryRunnerTest {
                 sourceExecuted.incrementAndGet();
                 if (query.id().equals("q1")) {
                     session.reason = Map.of("stage", "EXECUTE", "sqlState", "08006", "message", "连接断开");
+                    session.reconnectPending = true;
                     return QuerySideResult.executed(new QueryExecution(QueryExecution.Status.FAILED,
                             new QueryExecution.QueryError(QueryExecution.Stage.EXECUTE, "08006", 0, "连接断开"),
                             List.of(), List.of(), false, false, 0, 0));
@@ -239,15 +240,13 @@ class ConcurrentQueryRunnerTest {
             entries.add(entry);
             if (entry.get("id").equals("q1")) failurePersisted.countDown();
         });
-        assertTrue(sourceExecuted.get() <= 2);
+        assertEquals(8, sourceExecuted.get());
         for (Map<String, Object> entry : entries) {
             assertEquals("SUCCESS", side(entry, "target").get("status"));
-            if (!List.of("q1", "q2").contains(entry.get("id"))) {
-                assertEquals("NOT_EXECUTED", side(entry, "source").get("status"));
-                assertEquals("q1", side(side(entry, "source"), "error").get("queryId"));
-            }
+            assertEquals(entry.get("id").equals("q1") ? "FAILED" : "SUCCESS", side(entry, "source").get("status"));
         }
-        assertEquals("q1", side(side(environments, "source"), "error").get("queryId"));
+        assertEquals("CONNECTED", side(environments, "source").get("status"));
+        assertFalse(side(environments, "source").containsKey("error"));
     }
 
     @Test void writeFailureStopsClaimsAndReleasesEveryOwnerConnection() {
@@ -420,6 +419,7 @@ class ConcurrentQueryRunnerTest {
         final AtomicInteger closeCount;
         final long owner = Thread.currentThread().getId();
         Map<String, Object> reason;
+        boolean reconnectPending;
         boolean closed;
 
         FakeSession(String name, BiFunction<FakeSession, QueryCase, QuerySideResult> execution, AtomicInteger closeCount) {
@@ -432,8 +432,11 @@ class ConcurrentQueryRunnerTest {
         @Override QuerySideResult execute(QueryCase query, VerificationConfig config) {
             assertEquals(owner, Thread.currentThread().getId());
             assertFalse(closed);
+            if (reconnectPending) { reason = null; reconnectPending = false; }
             return execution.apply(this, query);
         }
+
+        @Override boolean reconnectPending() { return reconnectPending; }
 
         @Override Map<String, Object> unavailableReason() { return reason; }
 

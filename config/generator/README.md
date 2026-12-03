@@ -1,6 +1,6 @@
 # 查询与 DML 生成示例
 
-[generator.example.json](generator.example.json) 是根目录维护的综合生成示例，读取 [SQL 输入](../../examples/generator/export/sql.json)，包含从实际提取结果选取的 6 条定义，覆盖 SELECT、INSERT、UPDATE、DELETE。生成器只读源库，输出 `queries.json`、`dml-cases.json` 和 `coverage.json`，不执行生成的写入语句。
+[generator.example.json](generator.example.json) 是根目录维护的综合生成示例，读取 [SQL 输入](../../examples/generator/export/sql.json)，包含从实际提取结果选取的 6 条定义，覆盖 SELECT、INSERT、UPDATE、DELETE。生成器只读源库，输出 `querys.json`、`dml-case.json`，有失败时另写 `error.json`，不执行生成的写入语句。
 
 ## SQL 来源与范围
 
@@ -28,12 +28,12 @@ SQL 来自提取器已有的 `MenuRoleRelationMapper` 输出，保留原始语�
 ./gradlew :sql-manifest-generator:run --args='--config ../config/local/generation.json'
 ```
 
-IDEA 已提供 Gradle 类型的 `GeneratorMain（查询与DML示例）` 运行配置，从根工程调用 `:sql-manifest-generator:run`，参数为 `--args='--config ../config/generator/generator.example.json'`。Java 进程的工作目录为生成器模块目录，classpath 由模块 Gradle 依赖提供，避免依赖 IDEA 临时生成的 `GeneratorMain.main()` 任务。运行前确认数据源及本地密码文件可用；使用本地配置副本时，将参数改为 `--args='--config ../config/local/generation.json'`。若 IDEA 仍显示旧的 Application 配置，重新加载 Gradle 工程后选择 Gradle 类型的同名共享配置。
+IDEA 中可创建 Gradle 运行配置，任务为 `:sql-manifest-generator:run`，参数为 `--args='--config ../config/local/generation.json'`。Java 工作目录为生成器模块目录，依赖由 Gradle 提供；运行前确认本地配置的输入和数据源有效。
 
-本轮结果位于根目录 `build/sql-generated/run-*/`。`simpleCaseCounts` 为简单语句设置各类别的生成数量，XML 动态语句另受 `maxXmlScenariosPerStatement` 控制；数量受实际数据与生成边界约束，不保证凑满。
+本轮结果位于根目录 `build/sql-generated/run-*/`。配置只接受 `input`、`output`、`datasource`。全部输入定义和已提取变体均参与生成，不设置数量、场景或累计采样预算；无法生成的定义和结构保留具体原因。
 
 ## 接入业务 SQL
 
-将 `input` 改为本轮提取结果目录（其中需有 `sql.json`），同时调整数据源和 `allowedTables`。JSON 内的相对路径以配置文件目录为基准。
+将 `input` 改为本轮提取结果目录（其中需有 `sql.json`），同时调整数据源。JSON 内的相对路径以配置文件目录为基准。
 
-DML 自动生成需要完整主键或唯一键及可用样本，无法推导的定义记录在覆盖诊断中。查询与 DML 清单后续由验证器分批执行；生成成功不代表双库验证通过。
+DML 自动生成需要完整主键或唯一键及可用样本，无法推导的定义记录在 `error.json` 中。查询与 DML 清单后续由验证器分批执行；生成成功不代表双库验证通过。

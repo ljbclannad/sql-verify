@@ -22,6 +22,81 @@ class XmlSqlExpanderTest {
     private static final String NAMESPACE = "fixture.XmlConditions";
 
     @Test
+    void skipsEmptyAndWhenForEachItemsDoNotMatch() {
+        Fixture fixture = fixture("""
+                SELECT id FROM t_blog WHERE active = #{active}
+                <if test="ids != null and ids.size() &gt; 0">
+                    AND <foreach collection="ids" item="item" open="(" close=")" separator="OR">
+                        <if test="item == 1">kind = 1</if>
+                        <if test="item == 2">kind = 2</if>
+                    </foreach>
+                </if>
+                AND owner_id = #{owner} ORDER BY id
+                """);
+        var result = expand(fixture, () -> new HashMap<>(Map.of("ids", List.of(0), "active", 1, "owner", 7)));
+
+        assertTrue(result.warnings().stream().anyMatch(warning -> warning.contains("已跳过空条件")));
+        assertTrue(sql(result).contains("SELECT id FROM t_blog WHERE active = ? AND owner_id = ? ORDER BY id"));
+        assertTrue(sql(result).stream().anyMatch(text -> text.contains("kind = 1")));
+        for (var variant : result.variants()) {
+            assertFalse(variant.sql().matches("(?is).*\\bAND\\s*\\(\\s*\\).*"));
+            assertEquals(variant.parameterizedSql(), variant.sql());
+            assertEquals(List.of("active", "owner"), variant.parameterPaths());
+        }
+    }
+
+    @Test
+    void retainsOrderedParameterIdentityWithoutSampleValues() {
+        Fixture fixture = fixture("""
+                select case when #{dto.type} = 1 then name else code end from t_blog
+                where type = #{dto.type} and id in
+                <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+                """);
+        XmlSqlExpander.Result result = expand(fixture, () -> new HashMap<>(Map.of(
+                "dto", new HashMap<>(Map.of("type", 1)), "ids", List.of(1, 2))));
+
+        assertEquals(1, result.variants().size());
+        assertEquals(List.of("dto.type", "dto.type", "__frch_id_0", "__frch_id_1"),
+                result.variants().get(0).parameterPaths());
+        assertTrue(result.variants().get(0).sql().contains("?"));
+    }
+
+    @Test
+    void prioritizesNonEmptyCollectionsBeforeBoundaryCombinationsAtLimit() {
+        Fixture fixture = fixture("""
+                select * from t_blog
+                <where>
+                    <if test="enabled != null">and enabled = #{enabled}</if>
+                    <if test="ids != null">and id in
+                        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+                    </if>
+                </where>
+                """);
+        XmlSqlExpander.Result result = new XmlSqlExpander().expand(fixture.configuration(), fixture.statement(),
+                fixture.template(), () -> new HashMap<>(Map.of("enabled", 1, "ids", List.of(1))), 2);
+
+        assertEquals(Set.of("select * from t_blog WHERE enabled = ? and id in (?)",
+                "select * from t_blog WHERE id in (?)"), sql(result));
+        assertFalse(result.complete(), "未遍历的空/null 集合边界仍应标为覆盖不完整");
+        assertTrue(result.warnings().stream().anyMatch(message -> message.contains("集合边界")));
+    }
+
+    @Test
+    void retainsReachableMalformedEmptyCollectionWhenBudgetAllows() {
+        Fixture fixture = fixture("""
+                select * from t_blog
+                <where><if test="ids != null">and id in
+                    <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+                </if></where>
+                """);
+        XmlSqlExpander.Result result = expand(fixture, () -> new HashMap<>(Map.of("ids", List.of(1))));
+
+        assertEquals(Set.of("select * from t_blog WHERE id in (?)", "select * from t_blog WHERE id in",
+                "select * from t_blog"), sql(result));
+        assertTrue(result.complete());
+    }
+
+    @Test
     void combinesThreeIndependentIfConditionsAndSynthesizesForeachCollection() {
         Fixture fixture = fixture("""
                 select * from t_blog

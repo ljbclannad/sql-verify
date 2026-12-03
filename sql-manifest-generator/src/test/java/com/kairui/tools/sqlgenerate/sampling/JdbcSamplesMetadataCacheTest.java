@@ -22,6 +22,7 @@ import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -50,8 +51,7 @@ class JdbcSamplesMetadataCacheTest {
         Path path = temporary.resolve("generator.json");
         JsonSupport.write(path, Map.of("input", temporary.toString(), "output", temporary.resolve("output").toString(),
                 "datasource", Map.of("driverClassName", CountingDriver.class.getName(), "jdbcUrl", countedUrl,
-                        "username", "sa", "passwordFile", password.toString()),
-                "excludedTables", List.of()));
+                        "username", "sa", "passwordFile", password.toString())));
         config = GeneratorConfig.read(path);
     }
 
@@ -71,50 +71,25 @@ class JdbcSamplesMetadataCacheTest {
         }
     }
 
-    @Test void keepsSchemaAndQuotedCaseDistinctWhenCheckingExclusions() throws Exception {
-        setExclusions(List.of("other.beta", "`beta`"));
+    @Test void keepsSchemaAndQuotedCaseDistinct() throws Exception {
         try (JdbcSamples samples = new JdbcSamples(config)) {
             samples.table("beta");
-            assertThrows(IllegalArgumentException.class, () -> samples.table("other.beta"));
-            assertThrows(IllegalArgumentException.class, () -> samples.table("`beta`"));
-            assertEquals(1, calls.get("getColumns"));
+            assertNotNull(samples.table("other.beta"));
+            assertNotNull(samples.table("`beta`"));
+            assertEquals(3, calls.get("getColumns"));
         }
     }
 
-    /** 缺省和空列表都允许访问已有表，包括其他 schema 的表。 */
-    @Test void missingOrEmptyExclusionsDoNotRestrictTables() throws Exception {
-        for (boolean omitted : List.of(false, true)) {
-            Path path = temporary.resolve("generator.json");
-            var root = JsonSupport.object(JsonSupport.read(path), "配置");
-            if (omitted) root.remove("excludedTables");
-            JsonSupport.write(path, root);
-            try (JdbcSamples samples = new JdbcSamples(GeneratorConfig.read(path))) {
-                samples.table("beta");
-                samples.table("other.beta");
-                samples.table("`beta`");
-            }
-        }
-    }
-
-    /** 排除实际表后，带 schema 和引号的别名也不能绕过限制。 */
-    @Test void rejectsExcludedTableAcrossAliasesButAllowsOtherTables() throws Exception {
-        setExclusions(List.of("beta"));
+    /** 三字段配置不包含表过滤；不同表及同表别名保持元数据身份。 */
+    @Test void aliasesReuseIdentityAndOtherSchemasRemainAvailable() throws Exception {
         try (JdbcSamples samples = new JdbcSamples(config)) {
-            assertThrows(IllegalArgumentException.class, () -> samples.table("beta"));
-            assertThrows(IllegalArgumentException.class, () -> samples.table("PUBLIC.BETA"));
-            assertThrows(IllegalArgumentException.class, () -> samples.table("`PUBLIC`.`BETA`"));
-            samples.table("alpha");
-            samples.table("other.beta");
-            samples.table("`beta`");
+            var beta = samples.table("beta");
+            assertSame(beta, samples.table("PUBLIC.BETA"));
+            assertSame(beta, samples.table("`PUBLIC`.`BETA`"));
+            assertNotNull(samples.table("alpha"));
+            assertNotNull(samples.table("other.beta"));
+            assertNotNull(samples.table("`beta`"));
         }
-    }
-
-    private void setExclusions(List<String> excluded) throws Exception {
-        Path path = temporary.resolve("generator.json");
-        var root = JsonSupport.object(JsonSupport.read(path), "配置");
-        root.put("excludedTables", excluded);
-        JsonSupport.write(path, root);
-        config = GeneratorConfig.read(path);
     }
 
     @Test void doesNotReuseMetadataBetweenSamplingTransactions() throws Exception {

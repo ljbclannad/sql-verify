@@ -23,6 +23,10 @@ dependencies {
     testImplementation 'com.h2database:h2:2.2.224'
 }
 application { mainClass = 'com.kairui.tools.sqlgenerate.GeneratorMain' }
+tasks.named('run') {
+    // 根任务选择器也会匹配子模块 run；根提取入口运行时不重复启动无参数生成器。
+    onlyIf { !gradle.taskGraph.hasTask(':run') }
+}
 tasks.named('test') {
     useJUnitPlatform()
     exclude '**/VerifierCompatibilityTest.class'

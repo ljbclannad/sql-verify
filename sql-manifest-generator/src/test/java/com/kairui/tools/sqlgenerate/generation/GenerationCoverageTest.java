@@ -1,7 +1,9 @@
 package com.kairui.tools.sqlgenerate.generation;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
+import com.kairui.tools.sqlquery.QueryManifestReader;
 
 import com.alibaba.fastjson2.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
@@ -23,8 +25,9 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 人工限制只停止扩展，真实错误仍使生成有缺口；截断数据不得用作写入断言。 */
-class GenerationLimitsTest {
+/** 查询与 DML 全量生成、完整采样和失败隔离的回归。 */
+class GenerationCoverageTest {
+    private final InputFixture inputFixture = new InputFixture();
     @TempDir Path temporary;
     private JSONObject config;
 
@@ -33,90 +36,123 @@ class GenerationLimitsTest {
         config = new JSONObject(); config.put("input", input.toString()); config.put("output", temporary.resolve("output").toString());
     }
 
-    @Test void explicitAttemptsAndDomainExpansionAreNormalLimits() throws Exception {
+    @Test void explicitScenesAndFiniteDomainsAreFullyGenerated() throws Exception {
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT #{id} AS id</select>", "SELECT ? AS id")));
-        config.put("maxCandidateAttempts", 2);
-        config.put("statements", Map.of("sample.find", Map.of("scenarios", IntStream.range(1, 6).mapToObj(id ->
+
+        inputFixture.generation(Map.of("sample.find", Map.of("scenarios", IntStream.range(1, 6).mapToObj(id ->
                 Map.of("expand", false, "values", Map.of("id", value(id)))).toList())));
-        var attempts = run(); assertEquals(2, attempts.queries()); complete(attempts, "ATTEMPT_LIMIT");
+        var attempts = run(); assertEquals(5, attempts.queries()); assertEquals(0, attempts.exitCode());
+        assertFalse(report(attempts).toString().contains("ATTEMPT_LIMIT"));
+        var inputs = new QueryManifestReader().read(attempts.directory().resolve("querys.json")).queries();
+        for (int id = 1; id <= 5; id++) {
+            final int expected = id;
+            assertTrue(inputs.stream().anyMatch(query -> Integer.valueOf(expected).equals(query.parameters().get(0).value())));
+        }
 
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT 1 <if test=\"id != null\">WHERE #{id} IS NOT NULL</if></select>", "SELECT 1 WHERE ? IS NOT NULL")));
-        config.put("maxCandidateAttempts", 1);
-        config.put("statements", Map.of("sample.find", Map.of("scenarios", List.of(Map.of("values", Map.of("id", value(1)))))));
-        complete(run(), "DOMAIN_LIMIT");
+
+        inputFixture.generation(Map.of("sample.find", Map.of("scenarios", List.of(Map.of("values", Map.of("id", value(1)))))));
+        var expanded = run(); assertEquals(2, expanded.queries()); assertEquals(0, expanded.exitCode());
+        assertFalse(report(expanded).toString().contains("DOMAIN_LIMIT"));
+        var expandedInputs = new QueryManifestReader().read(expanded.directory().resolve("querys.json")).queries();
+        assertTrue(expandedInputs.stream().anyMatch(query -> query.parameters().isEmpty()));
+        assertTrue(expandedInputs.stream().anyMatch(query -> query.parameters().size() == 1));
     }
 
-    @Test void globalCandidateLimitAndSimpleQuotaShortageAreNormal() throws Exception {
+    @Test void singleQueryAndDmlInputsDoNotRequireCountTargets() throws Exception {
         definitions(List.of(definition("sample.one", "XML", "SELECT 1", "SELECT 1"), definition("sample.two", "XML", "SELECT 2", "SELECT 2")));
-        config.put("maxGeneratedCases", 1);
-        var global = run(); assertEquals(1, global.queries()); complete(global, "GLOBAL_LIMIT");
-        config.remove("maxGeneratedCases");
+
+        var global = run(); assertEquals(2, global.queries()); assertEquals(0, global.exitCode());
+
         database();
         definitions(List.of(definition("sample.one", "GENERATED", "SELECT id FROM demo", "SELECT id FROM demo")));
-        var quota = run(); assertEquals(1, quota.queries()); complete(quota, "QUOTA_SHORTFALL");
-        var count = report(quota).getJSONArray("quotas").getJSONObject(0);
-        assertEquals(3, count.getIntValue("target")); assertEquals(1, count.getIntValue("actual"));
+        var query = run(); assertEquals(1, query.queries()); assertEquals(0, query.exitCode());
+        assertFalse(report(query).containsKey("quotas"));
+        definitions(List.of(definition("sample.delete", "GENERATED", "DELETE FROM demo WHERE id=#{key}", "DELETE FROM demo WHERE id=?")));
+        inputFixture.generation(Map.of("sample.delete", Map.of("scenarios", List.of(Map.of("parameters", List.of(value(1)))))));
+        var quota = run(); assertEquals(1, quota.dmlCases()); assertEquals(0, quota.exitCode());
+        assertFalse(report(quota).containsKey("quotas"));
     }
 
-    @Test void automaticQueryAndDmlCandidateLimitsKeepOnlyCheckedCases() throws Exception {
-        database(); config.put("maxCandidateAttempts", 1);
+    @Test void automaticQueriesAndDmlRetainRepresentativeSamples() throws Exception {
+        database();
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT id FROM demo WHERE id &gt;= #{key}</select>", "SELECT id FROM demo WHERE id >= ?")));
-        var query = run(); assertEquals(1, query.queries()); complete(query, "QUERY_CANDIDATE_LIMIT");
+        var query = run(); assertTrue(query.queries() > 0); assertEquals(0, query.exitCode());
+        assertFalse(report(query).toString().contains("QUERY_CANDIDATE_LIMIT"));
+
+        var uncapped = run();
+        assertEquals(Files.readString(uncapped.directory().resolve("querys.json")), Files.readString(query.directory().resolve("querys.json")));
+
         definitions(List.of(definition("sample.delete", "XML", "<delete>DELETE FROM demo WHERE id=#{key}</delete>", "DELETE FROM demo WHERE id=?")));
-        var dml = run(); assertEquals(1, dml.dmlCases()); complete(dml, "DML_CANDIDATE_LIMIT");
+        var dml = run(); assertEquals(1, dml.dmlCases()); assertEquals(0, dml.exitCode());
+        assertFalse(report(dml).toString().contains("DML_CANDIDATE_LIMIT"));
     }
 
-    @Test void queryAndByteBudgetsDoNotMasqueradeAsSamplingErrorsOrEmptySamples() throws Exception {
-        database(); config.put("maxReadQueries", 1);
+    @Test void queryAndDmlSamplingPreservesCompleteValues() throws Exception {
+        database();
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT id FROM demo WHERE id=#{key}</select>", "SELECT id FROM demo WHERE id=?")));
-        var reads = run(); complete(reads, "READ_QUERY_LIMIT");
+        var reads = run(); assertEquals(1, reads.queries()); assertEquals(0, reads.exitCode());
+        assertFalse(report(reads).toString().contains("READ_QUERY_LIMIT"));
         assertFalse(report(reads).toString().contains("EMPTY_SAMPLE"));
         assertFalse(report(reads).toString().contains("AUTO_SAMPLING_GAP"));
-        config.remove("maxReadQueries"); config.put("maxSampleBytes", 1);
+
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT id FROM demo WHERE name=#{term}</select>", "SELECT id FROM demo WHERE name=?")));
-        var bytes = run(); assertEquals(0, bytes.queries()); complete(bytes, "SAMPLE_BYTES_LIMIT");
-        assertFalse(report(bytes).toString().contains("初始1"), "超预算字段不得作为完整参数保存");
+        var bytes = run(); assertEquals(1, bytes.queries()); assertEquals(0, bytes.exitCode());
+        assertEquals(0, report(bytes).getIntValue("generationIssueCount"));
+        assertFalse(report(bytes).toString().contains("SAMPLE_BYTES_LIMIT"));
+        var queries = new QueryManifestReader().read(bytes.directory().resolve("querys.json")).queries();
+        assertEquals("初始1", queries.get(0).parameters().get(0).value(), "代表样本仍使用完整真实值");
+
+        definitions(List.of(definition("sample.delete", "XML", "<delete>DELETE FROM demo WHERE id=#{key}</delete>", "DELETE FROM demo WHERE id=?")));
+        var dmlBytes = run(); assertEquals(1, dmlBytes.dmlCases()); assertEquals(0, dmlBytes.exitCode());
+        assertFalse(report(dmlBytes).toString().contains("SAMPLE_BYTES_LIMIT"));
+
+        var dmlReads = run(); assertEquals(1, dmlReads.dmlCases()); assertEquals(0, dmlReads.exitCode());
     }
 
-    @Test void observedParameterFailureRemainsPartialAlongsideNormalAttemptLimit() throws Exception {
+    @Test void observedParameterFailureRemainsPartialWhileAllOtherScenariosAreRetained() throws Exception {
         definitions(List.of(definition("sample.find", "XML", "<select>SELECT #{id} AS id</select>", "SELECT ? AS id")));
-        config.put("maxCandidateAttempts", 2);
-        config.put("statements", Map.of("sample.find", Map.of("scenarios", List.of(
+
+        inputFixture.generation(Map.of("sample.find", Map.of("scenarios", List.of(
                 Map.of("parameters", List.of(value(1), value(2))),
                 Map.of("expand", false, "values", Map.of("id", value(3))),
                 Map.of("expand", false, "values", Map.of("id", value(4)))))));
-        var result = run(); assertEquals(1, result.queries()); assertEquals(2, result.exitCode());
+        var result = run(); assertEquals(2, result.queries()); assertEquals(2, result.exitCode());
         assertTrue(report(result).toString().contains("CANDIDATE_REJECTED"));
-        assertTrue(report(result).toString().contains("ATTEMPT_LIMIT"));
+        assertFalse(report(result).toString().contains("ATTEMPT_LIMIT"));
+        var inputs = new QueryManifestReader().read(result.directory().resolve("querys.json")).queries();
+        assertTrue(inputs.stream().anyMatch(query -> Integer.valueOf(3).equals(query.parameters().get(0).value())));
+        assertTrue(inputs.stream().anyMatch(query -> Integer.valueOf(4).equals(query.parameters().get(0).value())));
     }
 
-    @Test void driverReportedQueryTimeoutIsNormalButSqlFailureRemainsPartial() throws Exception {
+    @Test void driverReportedQueryTimeoutAndSqlFailureRetainExecutableCases() throws Exception {
         Path password = temporary.resolve("password.txt"); Files.writeString(password, "fixture");
-        config.put("allowedTables", List.of("demo"));
+
         definitions(List.of(definition("sample.constant", "XML", "SELECT 1", "SELECT 1")));
         for (boolean timeout : List.of(true, false)) {
-            config.put("datasource", Map.of("driverClassName", BudgetDriver.class.getName(),
-                    "jdbcUrl", "jdbc:budget-fixture:" + timeout, "username", "sa", "passwordFile", password.toString()));
+            config.put("datasource", Map.of("driverClassName", FailureDriver.class.getName(),
+                    "jdbcUrl", "jdbc:failure-fixture:" + timeout, "username", "sa", "passwordFile", password.toString()));
             var result = run();
             if (timeout) {
                 complete(result, "QUERY_TIMEOUT_LIMIT");
                 assertFalse(report(result).toString().contains("QUERY_OBSERVATION_GAP"));
             } else {
-                assertEquals(2, result.exitCode());
+                assertEquals(0, result.exitCode());
+                assertEquals(1, result.queries());
                 assertTrue(report(result).toString().contains("QUERY_OBSERVATION_GAP"));
             }
         }
     }
 
     /** 只模拟驱动返回的异常类型，不以超时文字或 SQLState 猜测预算耗尽。 */
-    public static class BudgetDriver extends org.h2.Driver {
+    public static class FailureDriver extends org.h2.Driver {
         static {
-            try { DriverManager.registerDriver(new BudgetDriver()); }
+            try { DriverManager.registerDriver(new FailureDriver()); }
             catch (SQLException error) { throw new ExceptionInInitializerError(error); }
         }
 
         @Override public Connection connect(String url, Properties properties) {
-            if (!url.startsWith("jdbc:budget-fixture:")) return null;
+            if (!url.startsWith("jdbc:failure-fixture:")) return null;
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{Connection.class},
                     (proxy, method, arguments) -> method.getName().equals("prepareStatement")
                             ? Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{PreparedStatement.class},
@@ -126,7 +162,7 @@ class GenerationLimitsTest {
                                     throw new SQLException("夹具 SQL 错误", "42000");
                                 }
                                 return null;
-                            }) : null);
+                            }) : method.getName().equals("isClosed") ? false : null);
         }
     }
 
@@ -138,7 +174,7 @@ class GenerationLimitsTest {
         }
         Path password = temporary.resolve("password.txt"); Files.writeString(password, "fixture");
         config.put("datasource", Map.of("driverClassName", "org.h2.Driver", "jdbcUrl", url, "username", "sa", "passwordFile", password.toString()));
-        config.put("allowedTables", List.of("demo")); config.put("sampleRows", 3);
+
     }
 
     private void definitions(List<Map<String, Object>> definitions) throws Exception {
@@ -150,10 +186,10 @@ class GenerationLimitsTest {
     private static Map<String, Object> value(int id) { return Map.of("jdbcType", "INTEGER", "value", id); }
     private ManifestGeneration.Result run() throws Exception {
         Path file = temporary.resolve("config.json"); JsonSupport.write(file, config);
-        return new ManifestGeneration().run(GeneratorConfig.read(file));
+        return new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(file)));
     }
     private JSONObject report(ManifestGeneration.Result result) throws Exception {
-        return JsonSupport.object(JsonSupport.read(result.directory().resolve("coverage.json")), "覆盖");
+        return JsonSupport.object(JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()), "覆盖");
     }
     private void complete(ManifestGeneration.Result result, String code) throws Exception {
         assertEquals(0, result.exitCode(), report(result).toString());

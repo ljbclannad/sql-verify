@@ -159,17 +159,17 @@ final class ConcurrentQueryRunner {
         try {
             if (state.stop.get()) return;
             // 工作步骤 1（工作线程）：在本线程创建源侧会话；默认工厂在这里实际调用 JDBC 建连。
-            source = sessionFactory.open(state.config.source(), true);
+            source = state.config.singleMode() ? null : sessionFactory.open(state.config.source(), true);
             if (state.stop.get()) return;
             // 同一工作线程再创建目标侧会话；两条连接只由本线程执行和关闭，不跨线程共享。
             target = sessionFactory.open(state.config.target(), true);
-            publishUnavailable(state.sourceUnavailable, source, workerId, null);
+            if (source != null) publishUnavailable(state.sourceUnavailable, source, workerId, null);
             publishUnavailable(state.targetUnavailable, target, workerId, null);
             // 工作步骤 2：先发布双侧初始化故障，再报告初始化完成，等待调用线程统一放行。
             state.initialized.countDown();
             state.release.await();
             if (state.stop.get()) return;
-            if (state.sourceUnavailable.get() != null) source.disable(state.sourceUnavailable.get());
+            if (source != null && state.sourceUnavailable.get() != null) source.disable(state.sourceUnavailable.get());
             if (state.targetUnavailable.get() != null) target.disable(state.targetUnavailable.get());
             while (!state.stop.get()) {
                 // 工作步骤 3：原子领取下一个下标，保证同一查询只被一个任务领取。
@@ -177,13 +177,14 @@ final class ConcurrentQueryRunner {
                 if (index >= state.queries.size()) break;
                 QueryCase query = state.queries.get(index);
                 // 工作步骤 4：先执行源库，再执行目标库；并发发生在不同查询之间，同一条的两侧在此顺序执行。
-                QuerySideResult sourceResult = execute(state, source, state.sourceUnavailable, query, workerId);
+                QuerySideResult sourceResult = state.config.singleMode() ? QuerySideResult.notExecuted(null)
+                        : execute(state, source, state.sourceUnavailable, query, workerId);
                 if (state.stop.get()) break;
                 QuerySideResult targetResult = execute(state, target, state.targetUnavailable, query, workerId);
                 if (state.stop.get()) break;
                 // 工作步骤 5：在连接所属线程比较行值并组装证据；逻辑序号按输入下标确定，不按完成时间确定。
                 ComparedQuery entry = ComparedQuery.compare(state.sequenceOffset + index + 1, workerId,
-                        query, sourceResult, targetResult, state.config);
+                        query, sourceResult, targetResult, state.config.singleMode());
                 // 工作步骤 6：创建本条结果的落盘确认信号；此 Future 不执行任务，仅用于等待调用线程确认。
                 CompletableFuture<Void> acknowledgement = new CompletableFuture<>();
                 state.pending.add(acknowledgement);
@@ -223,7 +224,7 @@ final class ConcurrentQueryRunner {
         }
     }
 
-    // 单侧执行入口：先检查全局停用原因，再调用 JDBC；失效信息供同侧其他工作任务复用。
+    // 初始化失败仍停用整侧；运行期失效仅由所属会话在下一条查询前重建。
     private QuerySideResult execute(State state, JdbcQuerySession session,
             AtomicReference<Map<String, Object>> unavailable, QueryCase query, int workerId) {
         if (state.stop.get()) return QuerySideResult.notExecuted(null);
@@ -238,11 +239,11 @@ final class ConcurrentQueryRunner {
         return result;
     }
 
-    // 仅发布该侧首次连接失效原因和触发位置；普通 SQL 错误不会自动停用整个数据源。
+    // 仅发布初始化等不可恢复的首次失效；运行期连接错误不能停用其他健康工作线程。
     private static void publishUnavailable(AtomicReference<Map<String, Object>> unavailable,
             JdbcQuerySession session, int workerId, String queryId) {
         Map<String, Object> cause = session.unavailableReason();
-        if (cause == null) return;
+        if (cause == null || session.reconnectPending()) return;
         Map<String, Object> reason = new LinkedHashMap<>(cause);
         reason.put("workerId", workerId);
         if (queryId != null) reason.put("queryId", queryId);
@@ -265,7 +266,7 @@ final class ConcurrentQueryRunner {
     /** 只保留每条连接的小型环境快照；连接元数据差异逐项列出，不累计查询结果。 */
     private static Map<String, Object> environments(State state) {
         Map<String, Object> result = new LinkedHashMap<>();
-        for (String name : List.of("source", "target")) {
+        for (String name : state.config.singleMode() ? List.of("target") : List.of("source", "target")) {
             List<Map<String, Object>> workers = new ArrayList<>();
             Map<String, Object> representative = null;
             List<Map<String, Object>> differences = new ArrayList<>();
@@ -292,7 +293,8 @@ final class ConcurrentQueryRunner {
             }
             Map<String, Object> side = new LinkedHashMap<>(representative);
             Map<String, Object> reason = (name.equals("source") ? state.sourceUnavailable : state.targetUnavailable).get();
-            side.put("status", reason == null ? "CONNECTED" : "UNAVAILABLE");
+            boolean degraded = workers.stream().anyMatch(worker -> !"CONNECTED".equals(worker.get("status")));
+            side.put("status", reason != null ? "UNAVAILABLE" : degraded ? "DEGRADED" : "CONNECTED");
             if (reason != null) side.put("error", reason);
             side.put("workers", workers);
             if (!differences.isEmpty()) side.put("metadataDifferences", differences);

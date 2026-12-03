@@ -42,7 +42,6 @@ public final class XmlEvaluation {
         if (!script.stripLeading().startsWith("<")) return List.of();
         XNode root = new XPathParser(XmlResources.parse(script, false)).evalNode("/script");
         List<Control> controls = new ArrayList<>(); catalog(root, "/script", controls);
-        if (controls.size() > 1024) throw new IllegalArgumentException("XML 控制点超过 1024，未进行求值");
         return List.copyOf(controls);
     }
 
@@ -63,7 +62,6 @@ public final class XmlEvaluation {
                     : tag.equals("foreach") ? child.getStringAttribute("collection", "")
                     : tag.equals("bind") ? child.getStringAttribute("value", "") : "";
             controls.add(new Control(path, tag.toUpperCase(Locale.ROOT), expression, outcomes));
-            if (controls.size() > 1024) throw new IllegalArgumentException("XML 控制点超过 1024，未进行求值");
             catalog(child, path, controls);
         }
     }
@@ -150,7 +148,6 @@ public final class XmlEvaluation {
                 if (value == null) record(path, "NULL");
                 else if (value instanceof Collection<?> collection) {
                     record(path, collection.isEmpty() ? "EMPTY" : collection.size() == 1 ? "SINGLE" : "MULTIPLE");
-                    if (collection.size() > 4096) throw new IllegalArgumentException("foreach 元素超过 4096，未截断或改写原集合");
                 } else throw new IllegalArgumentException("foreach 仅支持已类型化标量集合");
                 return delegate.apply(context);
             };
@@ -168,6 +165,9 @@ public final class XmlEvaluation {
             boolean applied = delegate.apply(context); if (tag.equals("bind")) record(path, "EVALUATED"); return applied;
         };
     }
+
+    /** 编译后的节点引用同一观察器；每次绑定前清空，失败事件也不会泄漏到下一次。 */
+    void reset() { counts.clear(); }
 
     private void record(String path, String outcome) { counts.merge(path + "\n" + outcome, 1, Integer::sum); }
 

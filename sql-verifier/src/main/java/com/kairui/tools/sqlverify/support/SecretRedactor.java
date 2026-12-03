@@ -14,7 +14,8 @@ public final class SecretRedactor {
     private final List<String> secrets;
 
     public SecretRedactor(VerificationConfig config) {
-        secrets = List.of(config.source().password(), config.target().password());
+        secrets = config.singleMode() ? List.of(config.target().password())
+                : List.of(config.source().password(), config.target().password());
     }
 
     public String redact(String value) {

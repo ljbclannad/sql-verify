@@ -1,6 +1,5 @@
 package com.kairui.tools.sqlverify.query;
 
-import com.kairui.tools.sqlverify.config.QueryComparisonOptions;
 import com.kairui.tools.sqlverify.config.VerificationConfig;
 
 import com.alibaba.fastjson2.JSON;
@@ -18,7 +17,6 @@ import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -28,13 +26,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class QueryComparisonIntegrationTest {
     @TempDir Path directory;
 
-    private VerificationConfig config(int concurrency, QueryComparisonOptions options) {
+    private VerificationConfig config(int concurrency) {
         String name = UUID.randomUUID().toString();
-        return new VerificationConfig(directory.resolve("queries.json"), directory.resolve("output"), 2, 5, 4096,
-                List.of(), new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:source" + name,
+        return new VerificationConfig(directory.resolve("queries.json"), directory.resolve("output"), 2, 5, 4096, new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:source" + name,
                         "sa", "source-secret", 1000, 5000),
                 new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:target" + name,
-                        "sa", "target-secret", 1000, 5000), concurrency, null, List.of(), List.of(), options);
+                        "sa", "target-secret", 1000, 5000), concurrency, null);
     }
 
     private QueryCase query(String id, String sql) { return new QueryCase(id, sql, List.of()); }
@@ -45,40 +42,40 @@ class QueryComparisonIntegrationTest {
 
     @Test void serialAndConcurrentRunsShareComparisonSummaryAndDurableEvidence() throws Exception {
         for (int concurrency : List.of(1, 2, 4)) {
-            VerificationConfig config = config(concurrency, new QueryComparisonOptions(Set.of("ordered"),
-                    Set.of("ordered", "prefix", "page"), Set.of("empty")));
+            VerificationConfig config = config(concurrency);
             VerificationRun.Result result = run(config, List.of(query("full", "SELECT 1"),
                     query("ordered", "SELECT X FROM SYSTEM_RANGE(1,2) ORDER BY X"),
                     query("prefix", "SELECT X FROM SYSTEM_RANGE(1,3) ORDER BY X"),
                     query("page", "SELECT X FROM SYSTEM_RANGE(1,3) ORDER BY X LIMIT 2"),
                     query("empty", "SELECT 1 WHERE 1=0"),
                     query("time", "SELECT TIMESTAMP '2026-10-10 12:30:00.123456', TIME '12:30:00', DATE '2026-10-10'")));
-            assertTrue(result.successful());
-            assertEquals(6, result.matchedQueries());
+            assertTrue(result.executionSuccessful());
+            assertFalse(result.successful());
+            assertEquals(3, result.matchedQueries());
             JSONObject report = JSON.parseObject(Files.readString(result.report()));
             JSONObject summary = report.getJSONObject("summary");
             assertEquals(6, summary.getIntValue("comparedQueries"));
-            assertEquals(6, summary.getIntValue("matchedQueries"));
-            assertEquals(0, summary.getIntValue("inconclusiveQueries"));
+            assertEquals(3, summary.getIntValue("matchedQueries"));
+            assertEquals(3, summary.getIntValue("inconclusiveQueries"));
             Map<String, JSONObject> entries = entries(report);
             assertEquals("FULL", entries.get("full").getJSONObject("comparison").getString("scope"));
             assertEquals("PREFIX", entries.get("prefix").getJSONObject("comparison").getString("scope"));
             assertEquals("PAGE", entries.get("page").getJSONObject("comparison").getString("scope"));
             assertEquals("2026-10-10T12:30:00.123456", entries.get("time").getJSONObject("source")
                     .getJSONArray("rows").getJSONArray(0).getString(0));
-            List<String> lines = Files.readAllLines(result.report().resolveSibling("queries.jsonl"));
-            assertEquals(6, lines.size());
-            for (String line : lines) {
-                JSONObject entry = JSON.parseObject(line);
-                assertEquals(entries.get(entry.getString("id")), entry);
-                assertEquals("MATCH", entry.getJSONObject("comparison").getString("status"));
+            assertFalse(Files.exists(result.report().resolveSibling(".queries.jsonl.tmp")));
+            assertEquals(6, entries.size());
+            for (JSONObject entry : entries.values()) {
+                String expected = List.of("prefix", "page", "empty").contains(entry.getString("id"))
+                        ? "INCONCLUSIVE" : "MATCH";
+                assertEquals(expected, entry.getJSONObject("comparison").getString("status"));
             }
         }
     }
 
     @Test void fullRowsIgnoreMetadataAndRetainDuplicateDifferencesBeforeRedaction() throws Exception {
         for (int concurrency : List.of(1, 2)) {
-            VerificationConfig config = config(concurrency, QueryComparisonOptions.defaults());
+            VerificationConfig config = config(concurrency);
             try (Connection source = DriverManager.getConnection(config.source().jdbcUrl(), "sa", config.source().password());
                  Connection target = DriverManager.getConnection(config.target().jdbcUrl(), "sa", config.target().password())) {
                 execute(source, "CREATE TABLE same_values(n DECIMAL(10,2))", "INSERT INTO same_values VALUES(1.00)",
@@ -103,7 +100,7 @@ class QueryComparisonIntegrationTest {
                 assertEquals(2, difference.getIntValue("sourceCount"));
                 assertEquals(1, difference.getIntValue("targetCount"));
                 assertEquals("DIFFERENT", entries.get("secrets").getJSONObject("comparison").getString("status"));
-                for (Path file : List.of(result.report(), result.report().resolveSibling("queries.jsonl"))) {
+                for (Path file : List.of(result.report())) {
                     String text = Files.readString(file);
                     assertFalse(text.contains("source-secret"));
                     assertFalse(text.contains("target-secret"));
@@ -114,7 +111,7 @@ class QueryComparisonIntegrationTest {
 
     @Test void defaultComparisonPassesCompleteResultsButRetainsRangeAndEmptyCoverageChecks() throws Exception {
         for (int concurrency : List.of(1, 2)) {
-            VerificationConfig config = config(concurrency, QueryComparisonOptions.defaults());
+            VerificationConfig config = config(concurrency);
             VerificationRun.Result result = run(config, List.of(query("full", "SELECT 1"),
                     query("prefix", "SELECT X FROM SYSTEM_RANGE(1,3) ORDER BY X"), query("empty", "SELECT 1 WHERE 1=0")));
             assertTrue(result.executionSuccessful());

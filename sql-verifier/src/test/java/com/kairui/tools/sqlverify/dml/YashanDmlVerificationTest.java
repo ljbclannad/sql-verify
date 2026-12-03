@@ -19,6 +19,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.ArrayList;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -57,7 +58,7 @@ class YashanDmlVerificationTest {
                 Fault.EMPTY_SESSION, Fault.DUPLICATE_SESSION, Fault.SESSION_ERROR)) {
             try (Fixture fixture = new Fixture()) {
                 JSONObject report = fixture.run("YashanDB", fault);
-                assertRejected(report, "YashanDB", true);
+                assertRejected(report, fixture.rejectedEvidence, "YashanDB", true);
                 fixture.assertOriginal();
             }
         }
@@ -67,7 +68,7 @@ class YashanDmlVerificationTest {
         for (Fault fault : List.of(Fault.TRANSACTIONS, Fault.ISOLATION_SUPPORT, Fault.TRIGGER)) {
             try (Fixture fixture = new Fixture()) {
                 JSONObject report = fixture.run("YashanDB", fault);
-                assertRejected(report, fault == Fault.TRIGGER ? "触发器" : "事务条件", false);
+                assertRejected(report, fixture.rejectedEvidence, fault == Fault.TRIGGER ? "触发器" : "事务条件", false);
                 fixture.assertOriginal();
             }
         }
@@ -76,7 +77,8 @@ class YashanDmlVerificationTest {
     @Test void unknownMissingAndAmbiguousEngineMetadataNeverWrites() throws Exception {
         for (String engine : List.of("MyISAM", "UNKNOWN", "NULL", "EMPTY", "DUPLICATE")) {
             try (Fixture fixture = new Fixture()) {
-                assertRejected(fixture.run(engine, Fault.NONE), "事务表", false);
+                JSONObject report = fixture.run(engine, Fault.NONE);
+                assertRejected(report, fixture.rejectedEvidence, "事务表", false);
                 fixture.assertOriginal();
             }
         }
@@ -89,25 +91,25 @@ class YashanDmlVerificationTest {
             JSONObject first = report.getJSONArray("cases").getJSONObject(0);
             assertEquals("FAIL", first.getJSONObject("source").getString("restoration"));
             assertFalse(first.getJSONObject("target").getBooleanValue("dmlAttempted"));
-            assertEquals("NOT_EXECUTED", report.getJSONArray("cases").getJSONObject(1).getString("verification"));
+            assertEquals(1, report.getJSONArray("cases").size(), "未开始的后续写入不进入执行报告");
             fixture.assertOriginal();
         }
     }
 
-    private void assertRejected(JSONObject report, String reason, boolean transactionStarted) {
+    private void assertRejected(JSONObject report, List<JSONObject> evidenceList, String reason, boolean transactionStarted) {
         assertEquals(0, report.getJSONObject("summary").getIntValue("successfulSides"));
-        for (Object raw : report.getJSONArray("cases")) {
-            for (String side : List.of("source", "target")) {
-                JSONObject evidence = ((JSONObject) raw).getJSONObject(side);
-                assertFalse(evidence.getBooleanValue("dmlAttempted"));
-                assertTrue(evidence.getJSONArray("errors").toJSONString().contains(reason), evidence.toJSONString());
-                assertEquals("PASS", evidence.getString("cleanup"));
-                if (transactionStarted) assertEquals("SUCCESS", evidence.getString("rollback"));
-            }
+        assertEquals(0, report.getJSONArray("cases").size());
+        assertEquals(4, evidenceList.size(), "两个用例两侧的预检证据应逐项核对，不能让空报告形成空断言");
+        for (JSONObject evidence : evidenceList) {
+            assertFalse(evidence.getBooleanValue("dmlAttempted"));
+            assertTrue(evidence.getJSONArray("errors").toJSONString().contains(reason), evidence.toJSONString());
+            assertEquals("PASS", evidence.getString("cleanup"));
+            if (transactionStarted) assertEquals("SUCCESS", evidence.getString("rollback"));
         }
     }
 
     private final class Fixture implements AutoCloseable {
+        private final List<JSONObject> rejectedEvidence = new ArrayList<>();
         private final String url = "jdbc:h2:mem:yashan" + UUID.randomUUID();
         private final Connection anchor = DriverManager.getConnection(url, "sa", "fixture-secret");
         private Fixture() throws SQLException {
@@ -120,12 +122,26 @@ class YashanDmlVerificationTest {
         private JSONObject run(String engine, Fault fault) throws Exception {
             var source = new VerificationConfig.DataSource("source", "org.h2.Driver", url, "sa", "fixture-secret", 1000, 5000);
             var target = new VerificationConfig.DataSource("target", "org.h2.Driver", url, "sa", "fixture-secret", 1000, 5000);
-            var config = new VerificationConfig(null, directory.resolve("results"), 30, 5, 4096, List.of(),
-                    source, target, 1, directory.resolve("cases.json"), List.of("demo_order"),
-                    List.of("order.insert", "order.update-status"));
+            var config = new VerificationConfig(null, directory.resolve("results"), 30, 5, 4096,
+                    source, target, 1, directory.resolve("cases.json"));
             DmlManifest manifest = new DmlManifestReader().read(Path.of("../examples/verifier/dml-cases.design.json"));
-            var runner = new DmlVerificationRun(ds -> open(engine, fault));
-            return JSON.parseObject(Files.readString(runner.run(config, manifest).report()));
+            // 本夹具只验证可执行写入的事务恢复；公共示例中的 DELETE 由拒绝执行回归覆盖。
+            var executable = manifest.cases().stream().filter(item -> !item.id().equals("order.delete")).toList();
+            manifest = new DmlManifest(executable, manifest.issues(), executable.size() + manifest.issues().size());
+            DmlSideExecutor.ConnectionFactory connections = ds -> open(engine, fault);
+            var runner = new DmlVerificationRun(connections);
+            var result = runner.run(config, manifest);
+            JSONObject report = JSON.parseObject(Files.readString(result.report()));
+            rejectedEvidence.clear();
+            if (report.getJSONArray("cases").isEmpty()) {
+                assertEquals(2, result.exitCode(), "预检拒绝不能被空报告改判通过");
+                for (var query : executable) for (var datasource : List.of(source, target)) {
+                    var evidence = new DmlSideExecutor(connections).execute(datasource, query,
+                            DmlGuard.check(query, config.rows()), config, new DmlTableCheck.Cache()).evidence();
+                    rejectedEvidence.add(JSON.parseObject(JSON.toJSONString(evidence)));
+                }
+            }
+            return report;
         }
 
         /** 元数据桩只适配协议；禁止提交，事务执行及恢复检查均经过正式验证器。 */

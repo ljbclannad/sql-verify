@@ -35,8 +35,6 @@ import java.util.regex.Pattern;
 
 /** 显式加载固定内容的 Mapper 资料，核对单语句后恢复 include；不注册完整 Mapper 或业务类型。 */
 public final class XmlResources {
-    private static final int MAX_BYTES = 8 * 1024 * 1024;
-    private static final int MAX_EXPANDED_CHARS = 1024 * 1024;
     private static final Pattern PROPERTY = Pattern.compile("\\$\\{([^}]+)}");
     private record Resource(String namespace, String fingerprint, Element mapper) { }
     private record Fragment(Element element, Resource resource) { }
@@ -50,17 +48,13 @@ public final class XmlResources {
     public static XmlResources read(JSONObject config, Path base) throws IOException {
         if (!config.containsKey("xmlResources")) return empty();
         var entries = JsonSupport.array(config.get("xmlResources"), "xmlResources");
-        if (entries.size() > 64) throw new IllegalArgumentException("XML 资源数量超过 64");
         List<Resource> resources = new ArrayList<>();
         Set<Path> seen = new LinkedHashSet<>();
-        long totalBytes = 0;
         for (Object entry : entries) {
             JSONObject item = JsonSupport.object(entry, "XML 资源");
             JsonSupport.keys(item, Set.of("path", "sha256"), "XML 资源");
             Path path = JsonSupport.path(base, item, "path").toRealPath();
             if (!seen.add(path)) throw new IllegalArgumentException("XML 资源路径重复");
-            totalBytes += Files.size(path);
-            if (totalBytes > MAX_BYTES) throw new IllegalArgumentException("XML 资源总量超过 8 MiB");
             String text = Files.readString(path);
             String expected = JsonSupport.text(item, "sha256");
             String fingerprint = JsonSupport.hash(text);
@@ -107,14 +101,12 @@ public final class XmlResources {
         Fragment original = statements.get(0);
         Set<Resource> used = new LinkedHashSet<>(); used.add(original.resource);
         Element restored = (Element) original.element.cloneNode(true);
-        ExpansionBudget budget = new ExpansionBudget();
-        expand(restored, namespace, definition.databaseId(), Map.of(), false, new LinkedHashSet<>(), used, budget);
+        expand(restored, namespace, definition.databaseId(), Map.of(), false, new LinkedHashSet<>(), used);
         String matchedAs;
         if (canonical(extracted).equals(canonical(original.element))) matchedAs = "ORIGINAL_TEMPLATE";
         else if (canonical(extracted).equals(canonical(restored))) matchedAs = "EXPANDED_TEMPLATE";
         else throw new IllegalArgumentException("XML_VERSION_MISMATCH：补充 XML 的语句与已保存模板不一致");
         String result = serialize(restored);
-        if (result.length() > MAX_EXPANDED_CHARS) throw new IllegalArgumentException("XML_EXPANSION_LIMIT：展开模板超过 1 MiB");
         return new Prepared(result, Map.of("matchedAs", matchedAs, "extractedTemplateFingerprint", JsonSupport.hash(template),
                 "restoredTemplateFingerprint", JsonSupport.hash(result), "resources", used.stream()
                         .map(r -> Map.of("namespace", r.namespace, "sha256", r.fingerprint)).toList(),
@@ -123,10 +115,8 @@ public final class XmlResources {
 
     /** include 属性仅在 XML 片段作用域内替换；剩余运行时 ${} 仍由模板边界拒绝。 */
     private void expand(Node node, String namespace, String databaseId, Map<String, String> variables, boolean included,
-                        Set<String> active, Set<Resource> used, ExpansionBudget budget) throws Exception {
-        budget.visit(node);
+                        Set<String> active, Set<Resource> used) throws Exception {
         if (node instanceof Element element && element.getTagName().equals("include")) {
-            if (active.size() >= 64 || ++budget.includes > 256) throw new IllegalArgumentException("XML_EXPANSION_LIMIT：include 深度或次数超过预算");
             String ref = substitute(element.getAttribute("refid"), variables, true);
             if (StrUtil.isBlank(ref)) throw new IllegalArgumentException("XML_INCLUDE_MISSING：refid 为空");
             String qualified = ref.contains(".") ? ref : namespace + "." + ref;
@@ -147,7 +137,7 @@ public final class XmlResources {
                 }
             }
             Element copy = (Element) fragment.element.cloneNode(true);
-            expand(copy, namespace, databaseId, scope, true, active, used, budget);
+            expand(copy, namespace, databaseId, scope, true, active, used);
             Node parent = element.getParentNode();
             while (copy.hasChildNodes()) {
                 Node child = copy.getFirstChild(); copy.removeChild(child);
@@ -165,12 +155,9 @@ public final class XmlResources {
                 node.setNodeValue(substitute(node.getNodeValue(), variables, false));
             }
         }
-        if (node instanceof Element element) {
-            for (int i = 0; i < element.getAttributes().getLength(); i++) budget.text(element.getAttributes().item(i).getNodeValue());
-        } else if (node.getNodeValue() != null) budget.text(node.getNodeValue());
         for (Node child = node.getFirstChild(); child != null;) {
             Node next = child.getNextSibling();
-            expand(child, namespace, databaseId, variables, included, active, used, budget);
+            expand(child, namespace, databaseId, variables, included, active, used);
             child = next;
         }
     }
@@ -200,9 +187,6 @@ public final class XmlResources {
             String replacement = variables.get(matcher.group(1));
             if (replacement == null && required) throw new IllegalArgumentException("XML_INCLUDE_PROPERTY：属性引用缺少常量依据");
             String value = replacement == null ? matcher.group() : replacement;
-            if ((long) result.length() + value.length() + matcher.start() > MAX_EXPANDED_CHARS) {
-                throw new IllegalArgumentException("XML_EXPANSION_LIMIT：属性替换超过文本预算");
-            }
             matcher.appendReplacement(result, Matcher.quoteReplacement(value));
         }
         matcher.appendTail(result); return result.toString();
@@ -210,7 +194,6 @@ public final class XmlResources {
 
     /** 标准 Mapper DOCTYPE 仅作为声明读取；不访问 DTD 网络或文件，禁止内部实体声明。 */
     public static Document parse(String text, boolean mapper) throws Exception {
-        if (text.length() > MAX_BYTES) throw new IllegalArgumentException("XML 输入超过读取限额");
         var factory = DocumentBuilderFactory.newInstance();
         factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
         factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", !mapper);
@@ -219,7 +202,6 @@ public final class XmlResources {
         factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, ""); factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
         factory.setExpandEntityReferences(false); factory.setXIncludeAware(false);
-        factory.setAttribute("http://www.oracle.com/xml/jaxp/properties/maxElementDepth", "256");
         var builder = factory.newDocumentBuilder();
         builder.setEntityResolver((publicId, systemId) -> new InputSource(new StringReader("")));
         builder.setErrorHandler(new DefaultHandler() {
@@ -284,15 +266,4 @@ public final class XmlResources {
         return result.toString();
     }
 
-    private static final class ExpansionBudget {
-        int nodes; int includes; int characters;
-        void visit(Node node) {
-            if (++nodes > 32768) {
-                throw new IllegalArgumentException("XML_EXPANSION_LIMIT：展开节点或文本超过预算");
-            }
-        }
-        void text(String text) {
-            if ((characters += text.length()) > MAX_EXPANDED_CHARS) throw new IllegalArgumentException("XML_EXPANSION_LIMIT：展开文本超过预算");
-        }
-    }
 }

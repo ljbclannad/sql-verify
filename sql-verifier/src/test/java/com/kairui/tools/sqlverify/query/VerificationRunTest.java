@@ -23,16 +23,15 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VerificationRunTest {
     @TempDir Path directory;
 
-    private VerificationConfig config(List<String> ids, String sourceDriver) {
+    private VerificationConfig config(String sourceDriver) {
         String name = UUID.randomUUID().toString();
         return new VerificationConfig(directory.resolve("queries.json"), directory.resolve("output"), 30, 5,
-                1024, ids,
+                1024,
                 new VerificationConfig.DataSource("source", sourceDriver, "jdbc:h2:mem:source" + name,
                         "sa", "source-secret", 1000, 5000),
                 new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:target" + name,
@@ -47,36 +46,34 @@ public class VerificationRunTest {
     private Map<String, Object> query(String id, String sql) { return Map.of("id", id, "sql", sql); }
 
     @Test void executesBothSidesAndContinuesAfterSqlFailure() throws Exception {
-        VerificationRun.Result result = run(config(List.of(), "org.h2.Driver"), List.of(
+        VerificationRun.Result result = run(config("org.h2.Driver"), List.of(
                 query("one", "SELECT 1 AS n"), query("bad", "SELECT missing_smoke_column"), query("two", "SELECT 2 AS n")));
         JSONObject report = JSON.parseObject(Files.readString(result.report()));
         assertEquals(2, result.failedSides());
         assertFalse(result.successful());
         assertEquals(2, report.getJSONObject("summary").getIntValue("comparedQueries"));
         assertTrue(report.getBooleanValue("comparisonImplemented"));
-        assertEquals("SUCCESS", report.getJSONArray("queries").getJSONObject(2).getJSONObject("target").getString("status"));
-        // H2 在 prepareStatement 时校验列名，报告应保留实际失败阶段。
-        assertEquals("PREPARE", report.getJSONArray("queries").getJSONObject(1).getJSONObject("source")
-                .getJSONObject("error").getString("stage"));
+        assertEquals(2, report.getJSONArray("queries").size());
+        assertEquals("SUCCESS", report.getJSONArray("queries").getJSONObject(1).getJSONObject("target").getString("status"));
+        // H2 在 prepareStatement 时拒绝列名，运行失败计数保留，公开报告只含真正执行的两条。
+        assertEquals("two", report.getJSONArray("queries").getJSONObject(1).getString("id"));
     }
 
-    @Test void inputErrorsAreNotExecutedAndUnknownIdsStopBeforeConnecting() throws Exception {
-        VerificationConfig config = config(List.of(), "missing.Driver");
+    @Test void inputErrorsAreNotExecutedOrConnected() throws Exception {
+        VerificationConfig config = config("missing.Driver");
         VerificationRun.Result result = run(config, List.of(query("write", "DELETE FROM patient"), query("args", "SELECT ?")));
         JSONObject report = JSON.parseObject(Files.readString(result.report()));
         assertEquals(2, result.invalidQueries());
         assertEquals("NOT_CONNECTED", report.getJSONObject("datasources").getJSONObject("source").getString("status"));
-        VerificationConfig selected = config(List.of("unknown"), "missing.Driver");
-        assertThrows(IllegalArgumentException.class, () -> run(selected, List.of(query("one", "SELECT 1"))));
     }
 
-    @Test void selectsQueriesAndRecordsConnectionFailureWithoutSecrets() throws Exception {
-        VerificationRun.Result result = run(config(List.of("two"), "missing.source-secret.Driver"),
+    @Test void retainsAllQueriesAndRecordsConnectionFailureWithoutSecrets() throws Exception {
+        VerificationRun.Result result = run(config("missing.source-secret.Driver"),
                 List.of(query("one", "SELECT 1"), query("two", "SELECT 2")));
         String json = Files.readString(result.report());
         JSONObject report = JSON.parseObject(json);
-        assertEquals(1, result.queryCount());
-        assertEquals(1, result.failedSides());
+        assertEquals(2, result.queryCount());
+        assertEquals(2, result.failedSides());
         assertFalse(json.contains("source-secret"));
         assertFalse(json.contains("target-secret"));
         assertEquals("DRIVER", report.getJSONObject("datasources").getJSONObject("source").getJSONObject("error").getString("stage"));
@@ -84,7 +81,7 @@ public class VerificationRunTest {
     }
 
     @Test void emptyManifestDoesNotConnectOrPass() throws Exception {
-        VerificationRun.Result result = run(config(List.of(), "missing.Driver"), List.of());
+        VerificationRun.Result result = run(config("missing.Driver"), List.of());
         JSONObject report = JSON.parseObject(Files.readString(result.report()));
         assertFalse(result.successful());
         assertEquals("NOT_CONNECTED", report.getJSONObject("datasources").getJSONObject("source").getString("status"));
@@ -92,7 +89,7 @@ public class VerificationRunTest {
 
     /** 第二条查询执行时，前一条的双侧结果已经可以从文件读取。 */
     @Test void persistsBothSidesBeforeExecutingNextQuery() throws Exception {
-        VerificationConfig config = config(List.of(), "org.h2.Driver");
+        VerificationConfig config = config("org.h2.Driver");
         try (Connection source = DriverManager.getConnection(config.source().jdbcUrl(), "sa", config.source().password());
              Connection target = DriverManager.getConnection(config.target().jdbcUrl(), "sa", config.target().password())) {
             for (Connection connection : List.of(source, target)) {
@@ -109,9 +106,7 @@ public class VerificationRunTest {
             for (String side : List.of("source", "target")) {
                 assertEquals(1, second.getJSONObject(side).getJSONArray("rows").getJSONArray(0).getIntValue(0));
             }
-            try (Stream<String> lines = Files.lines(result.report().resolveSibling("queries.jsonl"))) {
-                assertEquals(2, lines.count());
-            }
+            assertFalse(Files.exists(result.report().resolveSibling(".queries.jsonl.tmp")));
         }
     }
 
@@ -119,7 +114,7 @@ public class VerificationRunTest {
     public static int journalCount(String output) throws Exception {
         Path journal;
         try (Stream<Path> paths = Files.list(Path.of(output))) {
-            journal = paths.findFirst().orElseThrow().resolve("queries.jsonl");
+            journal = paths.findFirst().orElseThrow().resolve(".queries.jsonl.tmp");
         }
         try (Stream<String> lines = Files.lines(journal)) {
             return (int) lines.peek(line -> {
@@ -134,7 +129,7 @@ public class VerificationRunTest {
         Map<String, Object> nullParameter = new LinkedHashMap<>();
         nullParameter.put("jdbcType", "VARCHAR");
         nullParameter.put("value", null);
-        VerificationRun.Result result = run(config(List.of(), "org.h2.Driver"), List.of(Map.of("id", "typed",
+        VerificationRun.Result result = run(config("org.h2.Driver"), List.of(Map.of("id", "typed",
                 "sql", "SELECT CAST(? AS DECIMAL(30,4)) AS amount, CAST(? AS VARCHAR) AS empty_value",
                 "parameters", List.of(Map.of("jdbcType", "DECIMAL", "value", "1234567890123456789.1250"),
                         nullParameter))));
@@ -150,7 +145,7 @@ public class VerificationRunTest {
     }
 
     @Test void shortAndEscapedSecretsDoNotBreakReportKeys() {
-        VerificationConfig config = new VerificationConfig(directory, directory, 30, 1, 100, List.of(),
+        VerificationConfig config = new VerificationConfig(directory, directory, 30, 1, 100,
                 new VerificationConfig.DataSource("source", "driver", "url", "user", "a", 1, 1),
                 new VerificationConfig.DataSource("target", "driver", "url", "user", "quoted\"secret", 1, 1));
         Object values = new SecretRedactor(config).redactValues(Map.of("comparisonImplemented", "a quoted\"secret"));

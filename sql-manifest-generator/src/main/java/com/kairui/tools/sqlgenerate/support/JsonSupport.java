@@ -22,7 +22,6 @@ public final class JsonSupport {
     private JsonSupport() { }
 
     public static Object read(Path path) throws IOException {
-        if (Files.size(path) > 64L * 1024 * 1024) throw new IllegalArgumentException("JSON 输入超过 64 MiB 读取限额");
         try { return JSON.parse(Files.readString(path)); }
         catch (RuntimeException e) { throw new IllegalArgumentException("JSON 文件格式无效"); }
     }
@@ -49,7 +48,7 @@ public final class JsonSupport {
     }
 
     public static void keys(JSONObject value, Set<String> allowed, String label) {
-        if (!allowed.containsAll(value.keySet())) throw new IllegalArgumentException(label + "含未知字段");
+        if (!allowed.containsAll(value.keySet())) throw new IllegalArgumentException(label + "含未知字段：" + value.keySet().stream().filter(key -> !allowed.contains(key)).sorted().toList());
     }
 
     public static String text(JSONObject value, String key) {

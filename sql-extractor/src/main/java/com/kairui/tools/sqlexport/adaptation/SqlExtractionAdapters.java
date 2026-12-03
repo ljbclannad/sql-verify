@@ -9,9 +9,11 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.Set;
 
 /** 按定义作用域应用自动发现的适配器；排除有独立记录，改写失败不保留可执行成功状态。 */
 public final class SqlExtractionAdapters {
@@ -48,27 +50,37 @@ public final class SqlExtractionAdapters {
             if (!adapter.supports(sql.id)) continue;
             try {
                 Map<String, String> changes = new LinkedHashMap<>();
+                Set<String> rules = new LinkedHashSet<>();
                 String original = sql.template;
-                String template = rewrite(adapter, sql.template, changes);
-                String parameterized = rewrite(adapter, sql.parameterizedSql, changes);
-                String rendered = rewrite(adapter, sql.sql, changes);
+                var template = rewrite(adapter, sql.template, changes, rules);
+                var parameterized = rewrite(adapter, sql.parameterizedSql, changes, rules);
+                var rendered = rewrite(adapter, sql.sql, changes, rules);
+                List<String> parameterPaths = parameterPaths(parameterized, sql.parameterPaths);
                 List<XmlSqlExpander.Variant> variants = new ArrayList<>();
-                for (var variant : sql.variants) variants.add(new XmlSqlExpander.Variant(
-                        rewrite(adapter, variant.parameterizedSql(), changes), rewrite(adapter, variant.sql(), changes)));
-                sql.template = template;
-                sql.parameterizedSql = parameterized;
-                sql.sql = rendered;
+                for (var variant : sql.variants) {
+                    var variantParameterized = rewrite(adapter, variant.parameterizedSql(), changes, rules);
+                    var variantRendered = rewrite(adapter, variant.sql(), changes, rules);
+                    variants.add(new XmlSqlExpander.Variant(variantParameterized.sql(), variantRendered.sql(),
+                            parameterPaths(variantParameterized, variant.parameterPaths())));
+                }
+                sql.template = template.sql();
+                sql.parameterizedSql = parameterized.sql();
+                sql.sql = rendered.sql();
+                sql.parameterPaths = parameterPaths;
                 sql.variants = List.copyOf(variants);
                 sql.tableNameAdaptation = Map.of("adapter", adapter.getClass().getName(), "rewrites", Map.copyOf(changes),
                         "originalTemplateFingerprint", fingerprint(original));
+                if (!rules.isEmpty()) sql.dialectAdaptation = Map.of("adapter", adapter.getClass().getName(),
+                        "rules", List.copyOf(rules), "originalTemplateFingerprint", fingerprint(original));
             } catch (Exception | LinkageError e) {
                 sql.sql = null;
                 sql.parameterizedSql = null;
+                sql.parameterPaths = List.of();
                 sql.variants = List.of();
                 sql.status = sql.template == null ? "UNRESOLVED" : "TEMPLATE";
-                String message = "业务表名改写失败：" + e.getMessage();
+                String message = "业务 SQL 适配失败（表名或方言改写）：" + e.getMessage();
                 sql.error = sql.error == null ? message : sql.error + "；" + message;
-                errors.add(Map.of("source", sql.id, "phase", "表名改写", "error", message));
+                errors.add(Map.of("source", sql.id, "phase", "SQL适配", "error", message));
                 return;
             }
         }
@@ -88,11 +100,30 @@ public final class SqlExtractionAdapters {
         return false;
     }
 
-    private static String rewrite(SqlExtractionAdapter adapter, String text, Map<String, String> changes) {
-        if (text == null) return null;
+    private static SqlExtractionAdapter.Rewrite rewrite(SqlExtractionAdapter adapter, String text,
+                                                        Map<String, String> changes, Set<String> rules) {
+        if (text == null) return new SqlExtractionAdapter.Rewrite(null, Map.of());
         var result = adapter.rewrite(text);
         changes.putAll(result.tableNames());
-        return result.sql();
+        rules.addAll(result.dialectRules());
+        return result;
+    }
+
+    /** 表达式复制时同步复制原参数身份；缺失身份时明确失败，避免生成器错绑到其他条件。 */
+    private static List<String> parameterPaths(SqlExtractionAdapter.Rewrite result, List<String> paths) {
+        List<Integer> order = result.parameterOrder();
+        if (order == null) return paths;
+        boolean unchanged = true;
+        for (int index = 0; index < order.size(); index++) {
+            if (order.get(index) != index) { unchanged = false; break; }
+        }
+        if (unchanged) return paths;
+        List<String> reordered = new ArrayList<>();
+        for (int original : order) {
+            if (original >= paths.size()) throw new IllegalArgumentException("方言改写需要复制参数，但原问号缺少参数身份：" + original);
+            reordered.add(paths.get(original));
+        }
+        return List.copyOf(reordered);
     }
 
     private static String fingerprint(String template) throws NoSuchAlgorithmException {

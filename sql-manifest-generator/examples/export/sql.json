@@ -6,7 +6,23 @@
     "databaseId": "",
     "parameterizedSql": "SELECT ? AS id, ? AS amount",
     "status": "FILLED",
-    "parameterMode": "SAMPLE"
+    "parameterMode": "SAMPLE",
+    "generation": {
+      "scenarios": [
+        {
+          "parameters": [
+            {
+              "jdbcType": "BIGINT",
+              "value": "9223372036854775806"
+            },
+            {
+              "jdbcType": "DECIMAL",
+              "value": "1234567890123456789.1250"
+            }
+          ]
+        }
+      ]
+    }
   },
   {
     "id": "example.xml",
@@ -16,6 +32,18 @@
     "template": "<select id=\"xml\">SELECT 1 AS n <if test=\"name != null\">WHERE #{name} IS NOT NULL</if></select>",
     "parameterizedSql": "SELECT 1 AS n WHERE ? IS NOT NULL",
     "status": "FILLED",
-    "parameterMode": "SAMPLE"
+    "parameterMode": "SAMPLE",
+    "generation": {
+      "scenarios": [
+        {
+          "values": {
+            "name": {
+              "jdbcType": "VARCHAR",
+              "value": "示例"
+            }
+          }
+        }
+      ]
+    }
   }
 ]

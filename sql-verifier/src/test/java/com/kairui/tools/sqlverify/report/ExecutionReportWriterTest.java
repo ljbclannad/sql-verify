@@ -34,29 +34,29 @@ class ExecutionReportWriterTest {
         Path directory;
         try (ExecutionReportWriter writer = ExecutionReportWriter.open(output, UnaryOperator.identity())) {
             directory = writer.directory();
-            assertTrue(Files.isRegularFile(directory.resolve("queries.jsonl")));
+            assertTrue(Files.isRegularFile(directory.resolve(".queries.jsonl.tmp")));
             assertFalse(Files.exists(directory.resolve("verification.json")));
             writer.append(Map.of("id", "one", "sql", "SELECT 1"));
             assertEquals(1, writer.completedQueries());
-            String first = Files.readString(directory.resolve("queries.jsonl"));
+            String first = Files.readString(directory.resolve(".queries.jsonl.tmp"));
             assertTrue(first.endsWith("\n"));
             assertEquals("one", JSON.parseObject(first).getString("id"));
             writer.append(Map.of("id", "two", "sql", "SELECT 2"));
-            assertTrue(Files.readString(directory.resolve("queries.jsonl")).startsWith(first));
-            assertEquals(2, Files.readAllLines(directory.resolve("queries.jsonl")).size());
+            assertTrue(Files.readString(directory.resolve(".queries.jsonl.tmp")).startsWith(first));
+            assertEquals(2, Files.readAllLines(directory.resolve(".queries.jsonl.tmp")).size());
         }
-        // 未调用 finish 的提前退出，完整查询证据依然可查看；本版本不提供恢复执行。
-        assertEquals(2, Files.readAllLines(directory.resolve("queries.jsonl")).size());
+        // 受控提前退出也清理内部日志，不交付不完整的报告。
+        assertFalse(Files.exists(directory.resolve(".queries.jsonl.tmp")));
         assertFalse(Files.exists(directory.resolve("verification.json")));
     }
 
     @Test void normalizesObjectsAndRedactsEachRecordBeforeAnyFileWrite() throws Exception {
         try (ExecutionReportWriter writer = ExecutionReportWriter.open(output, this::redact)) {
-            writer.append(Map.of("id", "one", "source", Map.of("error", new Error("password secret\n详情"))));
-            String line = Files.readString(writer.directory().resolve("queries.jsonl"));
+            writer.append(Map.of("id", "one", "source", Map.of("status", "FAILED", "error", Map.of("stage", "EXECUTE", "message", "password secret\n详情"))));
+            String line = Files.readString(writer.directory().resolve(".queries.jsonl.tmp"));
             assertFalse(line.contains("secret"));
             assertTrue(line.contains("[已隐藏]"));
-            assertEquals(1, Files.readAllLines(writer.directory().resolve("queries.jsonl")).size());
+            assertEquals(1, Files.readAllLines(writer.directory().resolve(".queries.jsonl.tmp")).size());
             Path report = writer.finish(Map.of("datasources", Map.of("warning", "secret")));
             assertFalse(Files.readString(report).contains("secret"));
             assertEquals("password [已隐藏]\n详情", JSON.parseObject(Files.readString(report))
@@ -86,7 +86,7 @@ class ExecutionReportWriterTest {
             String text = Files.readString(report);
             JSONObject root = JSON.parseObject(text);
             assertEquals(30, root.getIntValue("rows"));
-            assertEquals(1, root.getJSONObject("summary").getIntValue("selectedQueries"));
+            assertEquals(1, root.getJSONObject("summary").getIntValue("reportedQueries"));
             JSONObject query = root.getJSONArray("queries").getJSONObject(0);
             assertEquals("typed", query.getString("id"));
             assertTrue(query.getJSONArray("parameters").getJSONObject(0).containsKey("value"));
@@ -109,7 +109,7 @@ class ExecutionReportWriterTest {
     @ParameterizedTest
     @ValueSource(strings = {"queries", "cases"})
     void writeFailurePreventsFurtherRecordsAndLeavesNoFinalReport(String arrayName) throws Exception {
-        Path journal = output.resolve(arrayName + ".jsonl");
+        Path journal = output.resolve("." + arrayName + ".jsonl.tmp");
         Files.writeString(journal, "");
         var constructor = ExecutionReportWriter.class.getDeclaredConstructor(Path.class, FileChannel.class,
                 UnaryOperator.class, String.class);

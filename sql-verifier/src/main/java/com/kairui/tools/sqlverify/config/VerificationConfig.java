@@ -6,67 +6,47 @@ import com.kairui.tools.sqlquery.JsonFiles;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /** 独立验证配置；默认两库数据基线一致，路径按配置目录解析，凭据不进入公开诊断。 */
 public record VerificationConfig(Path queries, Path output, int rows, int queryTimeoutSeconds,
-        long maxResultBytes, List<String> queryIds,
-        DataSource source, DataSource target, int concurrency,
-        Path dmlCases, List<String> allowedTables, List<String> caseIds, QueryComparisonOptions comparison) {
+        long maxResultBytes, DataSource source, DataSource target, int concurrency, Path dmlCases, boolean singleMode) {
     private static final int DEFAULT_QUERY_CONCURRENCY = 16;
     private static final int MAX_QUERY_CONCURRENCY = 32;
-    private static final Set<String> KEYS = Set.of("queries", "output", "rows", "queryTimeoutSeconds",
-            "maxResultBytes", "queryIds", "datasources", "concurrency",
-            "dmlCases", "allowedTables", "caseIds", "comparison");
+    private static final Set<String> DUAL_KEYS = Set.of("queries", "dmlCases", "output", "datasources");
+    private static final Set<String> SINGLE_KEYS = Set.of("mode", "queries", "output", "datasource");
     private static final Set<String> SOURCE_KEYS = Set.of("driverClassName", "jdbcUrl", "username",
             "passwordEnv", "passwordFile", "connectTimeoutMillis", "socketTimeoutMillis");
 
     public VerificationConfig {
-        queryIds = List.copyOf(queryIds);
-        allowedTables = List.copyOf(allowedTables);
-        caseIds = List.copyOf(caseIds);
-        if (comparison == null) throw new IllegalArgumentException("comparison 不能为空");
-        if (dmlCases != null && !comparison.equals(QueryComparisonOptions.defaults())) {
-            throw new IllegalArgumentException("DML 不使用查询 comparison 配置");
-        }
+        if (target == null || !singleMode && source == null) throw new IllegalArgumentException("验证模式缺少所需数据源");
+        if (singleMode && (source != null || dmlCases != null)) throw new IllegalArgumentException("单库模式只支持查询及单个数据源");
         if ((queries == null) == (dmlCases == null)) throw new IllegalArgumentException("queries 与 dmlCases 必须且只能填写一个");
         if (concurrency < 1 || concurrency > MAX_QUERY_CONCURRENCY) {
-            throw new IllegalArgumentException("concurrency 必须在 1 至 " + MAX_QUERY_CONCURRENCY + " 范围内");
+            throw new IllegalArgumentException("内部查询并发必须在 1 至 " + MAX_QUERY_CONCURRENCY + " 范围内");
         }
-        if (dmlCases != null && (concurrency != 1 || allowedTables.isEmpty() || !queryIds.isEmpty())) {
-            throw new IllegalArgumentException("DML 要求 concurrency=1、非空 allowedTables 且不使用 queryIds");
-        }
+        if (dmlCases != null && concurrency != 1) throw new IllegalArgumentException("DML 必须串行执行");
     }
 
     public boolean dmlMode() { return dmlCases != null; }
 
-    /** 构造查询或 DML 配置，查询比较声明默认为空。 */
+    /** 双库运行参数；DML 仍强制串行，不提供用例筛选或人工比较声明。 */
     public VerificationConfig(Path queries, Path output, int rows, int queryTimeoutSeconds,
-            long maxResultBytes, List<String> queryIds,
-            DataSource source, DataSource target, int concurrency,
-            Path dmlCases, List<String> allowedTables, List<String> caseIds) {
-        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes, queryIds,
-                source, target, concurrency, dmlCases, allowedTables, caseIds, QueryComparisonOptions.defaults());
+            long maxResultBytes, DataSource source, DataSource target, int concurrency, Path dmlCases) {
+        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes, source, target, concurrency, dmlCases, false);
     }
 
-    /** 原查询构造方式保持兼容，不引入 DML 字段。 */
+    /** 查询运行参数；执行保护由入口固定，定向检查可构造不同的内部保护值。 */
     public VerificationConfig(Path queries, Path output, int rows, int queryTimeoutSeconds,
-            long maxResultBytes, List<String> queryIds,
-            DataSource source, DataSource target, int concurrency) {
-        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes,
-                queryIds, source, target, concurrency, null, List.of(), List.of());
+            long maxResultBytes, DataSource source, DataSource target, int concurrency) {
+        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes, source, target, concurrency, null);
     }
 
-    /** 未指定查询并发时使用默认 16 个工作线程；实际线程数受有效查询数限制。 */
+    /** 未指定内部并发时使用 16 个工作线程，实际线程数受有效查询数限制。 */
     public VerificationConfig(Path queries, Path output, int rows, int queryTimeoutSeconds,
-            long maxResultBytes, List<String> queryIds,
-            DataSource source, DataSource target) {
-        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes,
-                queryIds, source, target, DEFAULT_QUERY_CONCURRENCY);
+            long maxResultBytes, DataSource source, DataSource target) {
+        this(queries, output, rows, queryTimeoutSeconds, maxResultBytes, source, target, DEFAULT_QUERY_CONCURRENCY);
     }
 
     /** 配置与环境变量先完整校验，通过后调用方才可连接数据库。 */
@@ -74,16 +54,16 @@ public record VerificationConfig(Path queries, Path output, int rows, int queryT
         // 输入准备步骤 1：路径以配置文件所在目录解析，与启动命令的工作目录无关。
         Path base = path.toAbsolutePath().normalize().getParent();
         Map<String, Object> json = JsonFiles.readObject(path);
-        JsonFiles.requireKeys(json, KEYS, "验证配置");
+        boolean single = json.containsKey("mode");
+        if (single && !"single".equals(JsonFiles.string(json.get("mode"), "mode"))) {
+            throw new IllegalArgumentException("mode 仅接受 single；双库验证省略 mode");
+        }
+        JsonFiles.requireKeys(json, single ? SINGLE_KEYS : DUAL_KEYS, "验证配置");
         if (json.containsKey("queries") == json.containsKey("dmlCases")) {
             throw new IllegalArgumentException("queries 与 dmlCases 必须且只能填写一个");
         }
-        // 输入准备步骤 2：确定查询或写入模式，拒绝混用专用字段；此阶段不创建 JDBC 会话。
+        // 双库支持查询或 DML；单库仅支持查询。两种模式都覆盖完整输入。
         boolean dml = json.containsKey("dmlCases");
-        if (dml ? json.containsKey("queryIds") || json.containsKey("comparison")
-                : json.containsKey("caseIds") || json.containsKey("allowedTables")) {
-            throw new IllegalArgumentException("查询与 DML 专用配置不能混用");
-        }
         String inputKey = dml ? "dmlCases" : "queries";
         Path input = base.resolve(JsonFiles.string(json.get(inputKey), inputKey)).normalize();
         if (!Files.isRegularFile(input)) throw new IllegalArgumentException("输入清单文件不存在或不是文件");
@@ -91,23 +71,18 @@ public record VerificationConfig(Path queries, Path output, int rows, int queryT
         if (Files.exists(output) && !Files.isDirectory(output)) {
             throw new IllegalArgumentException("output 必须是目录路径");
         }
-        // 输入准备步骤 3：解析读取、超时和并发预算；DML 默认串行，查询实际并发还受有效条目数限制。
-        int rows = integer(json, "rows", 30, Integer.MAX_VALUE - 1);
-        int timeout = integer(json, "queryTimeoutSeconds", 30, Integer.MAX_VALUE);
-        int concurrency = integer(json, "concurrency", dml ? 1 : DEFAULT_QUERY_CONCURRENCY,
-                MAX_QUERY_CONCURRENCY);
-        long maxBytes = positiveLong(json, "maxResultBytes", 5L * 1024 * 1024);
-        List<String> ids = stringList(json, dml ? "caseIds" : "queryIds");
-        List<String> tables = dml ? stringList(json, "allowedTables") : List.of();
+        if (single) {
+            return new VerificationConfig(input, output, 30, 30, 5L * 1024 * 1024, null,
+                    dataSource(JsonFiles.object(json.get("datasource"), "datasource"), "target", base, environment),
+                    DEFAULT_QUERY_CONCURRENCY, null, true);
+        }
         Map<String, Object> sources = JsonFiles.object(json.get("datasources"), "datasources");
         JsonFiles.requireKeys(sources, Set.of("source", "target"), "datasources");
-        // 输入准备步骤 4：解析两侧数据源及外部密码引用，构造完整配置后才交给执行入口。
-        return new VerificationConfig(dml ? null : input, output, rows, timeout, maxBytes,
-                dml ? List.of() : ids,
+        // 执行保护固定在内部；不再通过筛选、并发或比较配置改变输入 SQL 的覆盖范围。
+        return new VerificationConfig(dml ? null : input, output, 30, 30, 5L * 1024 * 1024,
                 dataSource(JsonFiles.object(sources.get("source"), "source"), "source", base, environment),
-                dataSource(JsonFiles.object(sources.get("target"), "target"), "target", base, environment), concurrency,
-                dml ? input : null, tables, dml ? ids : List.of(), json.containsKey("comparison")
-                        ? QueryComparisonOptions.read(json.get("comparison")) : QueryComparisonOptions.defaults());
+                dataSource(JsonFiles.object(sources.get("target"), "target"), "target", base, environment),
+                dml ? 1 : DEFAULT_QUERY_CONCURRENCY, dml ? input : null);
     }
 
     /** 数据源只接受外部凭据引用，默认限定网络等待时间。 */
@@ -148,19 +123,6 @@ public record VerificationConfig(Path queries, Path output, int rows, int queryT
         return new DataSource(name, driver, url, username, password,
                 integer(json, "connectTimeoutMillis", 10000, Integer.MAX_VALUE),
                 integer(json, "socketTimeoutMillis", 30000, Integer.MAX_VALUE));
-    }
-
-    private static List<String> stringList(Map<String, Object> json, String key) {
-        Object value = json.getOrDefault(key, List.of());
-        if (!(value instanceof List<?> values)) throw new IllegalArgumentException(key + " 必须为数组");
-        Set<String> ids = new LinkedHashSet<>();
-        for (Object item : values) {
-            if (!(item instanceof String id) || StrUtil.isBlank(id)) {
-                throw new IllegalArgumentException(key + " 必须包含非空字符串");
-            }
-            if (!ids.add(id)) throw new IllegalArgumentException(key + " 不允许重复");
-        }
-        return new ArrayList<>(ids);
     }
 
     private static int integer(Map<String, Object> json, String key, int fallback, int maximum) {

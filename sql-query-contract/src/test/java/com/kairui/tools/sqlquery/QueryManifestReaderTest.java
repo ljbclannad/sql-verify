@@ -140,6 +140,47 @@ class QueryManifestReaderTest {
     }
 
     @Test
+    void preservesGenerationIssuesAlongsideExecutableQueries() throws Exception {
+        QueryManifest manifest = read("""
+                {"queries":[{"id":"ready","sql":"SELECT 1"}],"generationIssues":[
+                  {"id":"missing","sql":"SELECT JSON_SERIALIZE(data) FROM demo WHERE id=?","message":"SAMPLE_BYTES_LIMIT：采样预算不足"},
+                  {"id":"unknown","sql":null,"message":"无法恢复查询结构"}
+                ]}
+                """);
+        assertEquals(3, manifest.total());
+        assertEquals(1, manifest.queries().size());
+        assertEquals(2, manifest.issues().size());
+        assertEquals("missing", manifest.issues().get(0).id());
+        assertEquals("查询未生成：SAMPLE_BYTES_LIMIT：采样预算不足", manifest.issues().get(0).message());
+        assertTrue(manifest.issues().get(0).sql().contains("JSON_SERIALIZE"));
+        assertEquals(null, manifest.issues().get(1).sql());
+    }
+
+    @Test
+    void acceptsManifestContainingOnlyGenerationIssues() throws Exception {
+        QueryManifest manifest = read("""
+                {"queries":[],"generationIssues":[{"id":"missing","message":"参数缺失"}]}
+                """);
+        assertEquals(1, manifest.total());
+        assertTrue(manifest.queries().isEmpty());
+        assertEquals("查询未生成：参数缺失", manifest.issues().get(0).message());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "null", "{}", "[null]", "[{}]",
+            "[{\"id\":\"q\",\"message\":\"缺口\"}]",
+            "[{\"id\":\"missing\",\"message\":\" \"}]",
+            "[{\"id\":\"missing\",\"message\":\"缺口\",\"sql\":12}]",
+            "[{\"id\":\"missing\",\"message\":\"缺口\",\"unknown\":1}]",
+            "[{\"id\":\"missing\",\"message\":\"缺口\"},{\"id\":\"missing\",\"message\":\"缺口\"}]"
+    })
+    void rejectsMalformedGenerationIssuesAndDuplicateIds(String issues) {
+        assertThrows(IllegalArgumentException.class, () -> read(
+                "{\"queries\":[{\"id\":\"q\",\"sql\":\"SELECT 1\"}],\"generationIssues\":" + issues + "}"));
+    }
+
+    @Test
     void fileAndParsingErrorsDoNotEchoSensitiveContent() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> reader.read(directory.resolve("missing.json")));
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,

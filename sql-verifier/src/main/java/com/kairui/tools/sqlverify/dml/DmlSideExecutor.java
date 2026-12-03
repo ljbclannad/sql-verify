@@ -57,7 +57,7 @@ final class DmlSideExecutor {
                 throw new SQLException("驱动不支持要求的本地事务条件", "0A000");
             }
             // 先核对实际表和回查范围，再开始业务事务，未确认时不写入。
-            DmlTableCheck.CheckedTable table = DmlTableCheck.check(connection, plan, query, config.allowedTables(), config.queryTimeoutSeconds(), metadataCache);
+            DmlTableCheck.CheckedTable table = DmlTableCheck.check(connection, plan, query, config.queryTimeoutSeconds(), metadataCache);
             state.environment.put("table", table.identity());
             state.environment.put("tableEngine", table.engine());
             connection.setReadOnly(false);

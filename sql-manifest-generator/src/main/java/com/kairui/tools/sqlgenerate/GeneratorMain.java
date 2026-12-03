@@ -16,7 +16,7 @@ public final class GeneratorMain {
             var result = new ManifestGeneration().run(GeneratorConfig.read(Path.of(args[1])));
             System.out.println("已生成查询 " + result.queries() + " 条、DML 用例 " + result.dmlCases()
                     + " 条；输出目录：" + result.directory());
-            System.out.println("生成状态不代表双库验证通过；缺口见 coverage.json。");
+            System.out.println("生成状态不代表双库验证通过；有失败时原因见 error.json。");
             exit = result.exitCode();
         } catch (Exception e) {
             System.err.println(e instanceof IllegalArgumentException ? e.getMessage() : "清单生成失败，请检查输入、只读权限及运行依赖。");

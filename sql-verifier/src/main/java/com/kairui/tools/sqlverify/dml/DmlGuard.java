@@ -31,13 +31,6 @@ final class DmlGuard {
                 Map<Identifier, List<Integer>> probeInConditions) { }
     record Filter(Identifier column, String operator, Long value) { }
 
-    static Table table(String text) {
-        Parser parser = new Parser(text);
-        Table table = parser.table();
-        if (parser.offset != parser.tokens.size()) fail("allowedTables 必须是精确表名");
-        return table;
-    }
-
     /** 同时解析写入与回查，记录参数位置供实际唯一键及固定值核对。 */
     static Plan check(DmlCase query, int rows) {
         if (query.probe().columnTypes().isEmpty() || query.probe().expectedBefore().size() > rows

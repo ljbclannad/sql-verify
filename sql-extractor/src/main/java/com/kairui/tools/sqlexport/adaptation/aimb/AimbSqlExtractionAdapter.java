@@ -8,7 +8,7 @@ import com.kairui.tools.sqlexport.adaptation.SqlTableReferences;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** AIMB 接入边界：复用业务动态表名处理器，日志类与日志表暂不进入兼容性验证输入。 */
+/** AIMB 接入边界：复用业务动态表名处理器与已启用的 MySQL 方言规则，排除日志类与日志表。 */
 public final class AimbSqlExtractionAdapter implements SqlExtractionAdapter {
     private static final String CONFIGURATION = "com.kairui.aimb.core.mybatis.MybatisPlusConfig";
     private static final Pattern LOG_CLASS = Pattern.compile("(?:^|[a-z0-9])Log(?:[A-Z]|$)|^Log(?:[A-Z]|$)");
@@ -42,7 +42,9 @@ public final class AimbSqlExtractionAdapter implements SqlExtractionAdapter {
 
     @Override
     public Rewrite rewrite(String sql) {
-        return SqlTableReferences.rewrite(sql, (text, table) -> handler().getTableNameHandler().dynamicTableName(text, table));
+        Rewrite tables = SqlTableReferences.rewrite(sql, (text, table) -> handler().getTableNameHandler().dynamicTableName(text, table));
+        AimbMysqlDialect.Result dialect = AimbMysqlDialect.rewrite(tables.sql());
+        return new Rewrite(dialect.sql(), tables.tableNames(), dialect.rules(), dialect.parameterOrder());
     }
 
     /** 只构造业务插件工厂并取得表名处理器，不调用数据源或 SqlSessionFactory 工厂。 */

@@ -5,10 +5,8 @@ import com.alibaba.fastjson2.JSONReader;
 import com.alibaba.fastjson2.JSONWriter;
 
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -19,6 +17,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.function.UnaryOperator;
 
@@ -38,7 +37,7 @@ public final class ExecutionReportWriter implements AutoCloseable {
         this.arrayName = arrayName;
     }
 
-    /** 每轮建立独立目录并立即创建证据文件，连接或执行中断时已写条目仍可查看。 */
+    /** 每轮建立独立目录，逐条写入内部临时日志；正常和失败收尾均清理临时文件。 */
     public static ExecutionReportWriter open(Path output, UnaryOperator<Object> sanitizer) throws IOException {
         return open(output, sanitizer, "queries");
     }
@@ -50,7 +49,7 @@ public final class ExecutionReportWriter implements AutoCloseable {
         Files.createDirectories(output);
         Path directory = Files.createTempDirectory(output,
                 LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS")) + "-");
-        FileChannel channel = FileChannel.open(directory.resolve(arrayName + ".jsonl"),
+        FileChannel channel = FileChannel.open(directory.resolve("." + arrayName + ".jsonl.tmp"),
                 StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         return new ExecutionReportWriter(directory, channel, sanitizer, arrayName);
     }
@@ -83,33 +82,22 @@ public final class ExecutionReportWriter implements AutoCloseable {
         if (!(sanitizedMetadata instanceof Map<?, ?> fields)) {
             throw new IllegalArgumentException("报告元数据必须为 JSON 对象");
         }
-        // 汇总步骤：流式复制已落盘 JSONL 到临时报告，全部写完再发布正式文件；中途失败不伪装完成。
         Path temporary = directory.resolve("verification.json.tmp");
         Path report = directory.resolve("verification.json");
-        try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE);
-             BufferedWriter writer = new BufferedWriter(Channels.newWriter(channel, StandardCharsets.UTF_8));
-             BufferedReader reader = Files.newBufferedReader(directory.resolve(arrayName + ".jsonl"), StandardCharsets.UTF_8)) {
-            writer.write("{\n");
-            for (Map.Entry<?, ?> field : fields.entrySet()) {
-                if (arrayName.equals(field.getKey())) continue;
-                writer.write(serialize(field.getKey()));
-                writer.write(":");
-                writer.write(serialize(field.getValue()));
-                writer.write(",\n");
-            }
-            writer.write("\"" + arrayName + "\":[\n");
-            String line;
-            boolean first = true;
-            while ((line = reader.readLine()) != null) {
-                if (!first) writer.write(",\n");
-                writer.write(line);
-                first = false;
-            }
-            writer.write("\n]}\n");
-            writer.flush();
-            channel.force(true);
-        } catch (IOException exception) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        fields.forEach((key, value) -> values.put(String.valueOf(key), value));
+        try {
+            ExecutedReportProjection.write(temporary, values, arrayName, consumer -> {
+                try (BufferedReader reader = Files.newBufferedReader(directory.resolve("." + arrayName + ".jsonl.tmp"), StandardCharsets.UTF_8)) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        @SuppressWarnings("unchecked") Map<String, Object> entry = (Map<String, Object>) JSON.parse(line,
+                                JSONReader.Feature.UseBigDecimalForDoubles, JSONReader.Feature.UseBigDecimalForFloats);
+                        consumer.accept(entry);
+                    }
+                }
+            });
+        } catch (IOException | RuntimeException exception) {
             unavailable = true;
             throw exception;
         }
@@ -120,6 +108,20 @@ public final class ExecutionReportWriter implements AutoCloseable {
             Files.move(temporary, report);
         }
         return report;
+    }
+
+    /** 离线按当前规则更新已有 JSON；发布前完整读取两遍，失败时保留原文件。 */
+    public static Path normalize(Path report) throws IOException {
+        Path input = report.toAbsolutePath();
+        ReportJsonStream.Metadata metadata = ReportJsonStream.read(input, entry -> { });
+        Path temporary = Files.createTempFile(input.getParent(), ".verification-normalize-", ".tmp");
+        try {
+            ExecutedReportProjection.write(temporary, metadata.fields(), metadata.arrayName(),
+                    consumer -> ReportJsonStream.read(input, consumer));
+            try { Files.move(temporary, input, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
+            catch (AtomicMoveNotSupportedException exception) { Files.move(temporary, input, StandardCopyOption.REPLACE_EXISTING); }
+            return input;
+        } finally { Files.deleteIfExists(temporary); }
     }
 
     /** 先转换记录、枚举等对象，再按值脱敏，保留显式 null 和高精度数值。 */
@@ -141,6 +143,11 @@ public final class ExecutionReportWriter implements AutoCloseable {
     @Override
     public void close() throws IOException {
         unavailable = true;
-        entries.close();
+        try {
+            entries.close();
+        } finally {
+            try { Files.deleteIfExists(directory.resolve("." + arrayName + ".jsonl.tmp")); }
+            finally { Files.deleteIfExists(directory.resolve("verification.json.tmp")); }
+        }
     }
 }

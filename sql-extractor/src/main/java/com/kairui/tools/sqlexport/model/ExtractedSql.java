@@ -15,6 +15,8 @@ public final class ExtractedSql {
     public String parameterizedSql;
     public String sql;
     public String parameterMode = "SAMPLE";
+    // 与问号顺序一致的 MyBatis 属性身份，只用于关联参数，不包含样例值。
+    public List<String> parameterPaths = List.of();
     public List<XmlSqlExpander.Variant> variants = List.of();
     public Boolean combinationsComplete;
     public List<String> combinationWarnings = List.of();
@@ -26,6 +28,8 @@ public final class ExtractedSql {
     public String error;
     // 记录业务适配器、实际表名变化及改写前模板指纹；不保存业务配置与凭据。
     public Map<String, Object> tableNameAdaptation;
+    // 方言改写与表名映射分别记录，规则只包含本定义实际发生的转换。
+    public Map<String, Object> dialectAdaptation;
 
     public ExtractedSql(String id, String sourceType, String source, String databaseId, String template) {
         this.id = id;

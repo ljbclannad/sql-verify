@@ -12,6 +12,7 @@ def packageReadmeReplacements = [
 ]
 def packageConfigReplacements = [
         '../../build/sql-verification': '../../reports/queries',
+        '../../build/sql-single-verification': '../../reports/single',
         '../../build/sql-dml-verification': '../../reports/dml',
         '../../sql-verifier/README.md': '../../README.md'
 ]
@@ -30,7 +31,7 @@ distributions {
             from(tasks.named('jar')) { into 'lib' }
             from(configurations.runtimeClasspath) { into 'lib' }
             from(rootProject.file('config/verifier')) {
-                include 'verification.example.json', 'verification.dml.example.json', 'README.md'
+                include 'verification.example.json', 'verification.single.example.json', 'verification.dml.example.json', 'README.md'
                 into 'config/verifier'
                 // 运行包的生成结果放在 reports；输入路径沿用同一相对目录布局。
                 filter { line -> packageConfigReplacements.inject(line) { text, entry -> text.replace(entry.key, entry.value) } }
@@ -76,7 +77,6 @@ dependencies {
     implementation project(':sql-query-contract')
     implementation 'cn.hutool:hutool-all:5.8.25'
     implementation 'com.alibaba.fastjson2:fastjson2:2.0.64'
-    implementation 'org.apache.poi:poi-ooxml:5.2.5'
     runtimeOnly 'com.mysql:mysql-connector-j:8.0.33'
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.9.3'

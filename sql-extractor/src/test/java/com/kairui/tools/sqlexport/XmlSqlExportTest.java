@@ -38,9 +38,14 @@ class XmlSqlExportTest {
         assertTrue(variants.contains("select * from t_blog where id in ( ? )"), variants.toString());
         assertTrue(variants.contains("select * from t_blog where id in ( ? ) and title = ? and content = ? or owner = ?"), variants.toString());
         assertEquals(entry.getString("parameterizedSql"), entry.getString("sql"));
+        assertEquals(entry.getJSONArray("variants").getJSONObject(0).getJSONArray("parameterPaths"),
+                entry.getJSONArray("parameterPaths"));
         for (Object item : entry.getJSONArray("variants")) {
             var variant = JSON.parseObject(JSON.toJSONString(item));
             assertEquals(variant.getString("parameterizedSql"), variant.getString("sql"));
+            assertEquals(variant.getString("sql").chars().filter(value -> value == '?').count(),
+                    variant.getJSONArray("parameterPaths").size());
+            assertTrue(variant.getJSONArray("parameterPaths").getString(0).startsWith("__frch_item_"));
         }
         for (String file : List.of("all.sql", "sql/xml__BlogMapper.sql")) {
             String content = Files.readString(output.resolve(file));

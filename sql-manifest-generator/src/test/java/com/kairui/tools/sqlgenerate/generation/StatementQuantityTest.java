@@ -1,16 +1,15 @@
 package com.kairui.tools.sqlgenerate.generation;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 
 import com.alibaba.fastjson2.JSONObject;
-import com.kairui.tools.sqlquery.QueryManifestReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.JDBCType;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,79 +19,87 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** 按定义限制最终有效组合，不将输入数量、重复来源或探索预算当作交付数量。 */
+/** 查询保留全部有效输入，跨定义合并相同用例；旧数量配置不再排除查询。 */
 class StatementQuantityTest {
+    private final InputFixture inputFixture = new InputFixture();
     @TempDir Path temporary;
 
-    @Test void defaultsToTenUniqueCasesForEachDefinitionAndMergesDuplicateSources() throws Exception {
+    @Test void retainsAllUniqueCasesForEachDefinitionAndMergesDuplicateSources() throws Exception {
         JSONObject config = config(List.of(definition("sample.first", "XML"), definition("sample.second", "XML")));
         List<Map<String, Object>> scenarios = scenes(20);
         Map<String, Object> duplicate = new LinkedHashMap<>(scenarios.get(0)); duplicate.put("name", "重复输入");
         scenarios.add(0, duplicate);
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenarios), "sample.second", Map.of("scenarios", scenes(20))));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenarios), "sample.second", Map.of("scenarios", scenes(20))));
         var result = run(config);
-        assertEquals(10, result.queries()); assertEquals(0, result.exitCode());
+        assertEquals(20, result.queries()); assertEquals(0, result.exitCode());
         JSONObject report = report(result);
-        assertEquals(10, report.getIntValue("maxXmlScenariosPerStatement"));
-        assertEquals(10, report.getJSONObject("xmlScenarios").getIntValue("sample.first"));
-        assertEquals(10, report.getJSONObject("xmlScenarios").getIntValue("sample.second"));
+        assertEquals("ALL_EXTRACTED_SQL", report.getString("queryCoverage"));
+        for (String id : List.of("sample.first", "sample.second")) {
+            JSONObject selection = report.getJSONObject("statementSelections").getJSONObject(id);
+            assertEquals("UNLIMITED", selection.getString("limit"));
+            assertEquals(20, selection.getIntValue("selectedCount"));
+            assertEquals(0, selection.getIntValue("excludedCount"));
+        }
+        assertEquals(20, report.getJSONObject("xmlScenarios").getIntValue("sample.first"));
+        assertEquals(20, report.getJSONObject("xmlScenarios").getIntValue("sample.second"));
         assertEquals("COMPLETE", report.getString("status"));
-        assertTrue(report.getJSONArray("diagnostics").stream().allMatch(d -> ((JSONObject) d).getString("code").equals("SCENARIO_LIMIT")));
+        assertTrue(report.getJSONArray("diagnostics").isEmpty());
         for (Object item : report.getJSONArray("entries")) {
             Set<String> ids = ((JSONObject) item).getJSONArray("sources").stream()
                     .map(source -> ((JSONObject) source).getString("id")).collect(Collectors.toSet());
             assertEquals(Set.of("sample.first", "sample.second"), ids);
         }
-        assertEquals(Files.readString(result.directory().resolve("queries.json")), Files.readString(run(config).directory().resolve("queries.json")));
+        assertEquals(Files.readString(result.directory().resolve("querys.json")), Files.readString(run(config).directory().resolve("querys.json")));
     }
 
-    @Test void differentSqlDefinitionsHaveIndependentLimits() throws Exception {
+    @Test void differentSqlDefinitionsRetainAllInputs() throws Exception {
         Map<String, Object> second = new LinkedHashMap<>(definition("sample.second", "XML"));
         second.put("template", "<select>SELECT #{id} AS otherId</select>");
+        second.put("parameterizedSql", "SELECT ? AS otherId");
         JSONObject config = config(List.of(definition("sample.first", "XML"), second));
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenes(15)), "sample.second", Map.of("scenarios", scenes(15))));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenes(15)), "sample.second", Map.of("scenarios", scenes(15))));
         var result = run(config);
-        assertEquals(20, result.queries()); assertEquals(0, result.exitCode());
+        assertEquals(30, result.queries()); assertEquals(0, result.exitCode());
     }
 
-    @Test void configuredLimitCanBeSmallerOrLargerThanTen() throws Exception {
+    @Test void allDistinctScenariosBecomeQueryInputs() throws Exception {
         JSONObject config = config(List.of(definition("sample.first", "XML")));
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenes(20))));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenes(20))));
         for (int limit : List.of(2, 15)) {
-            config.put("maxXmlScenariosPerStatement", limit);
+
             var result = run(config);
-            assertEquals(limit, result.queries()); assertEquals(0, result.exitCode());
+            assertEquals(20, result.queries()); assertEquals(0, result.exitCode());
         }
     }
 
-    @Test void fewerUniqueInputsAreNotPaddedToTen() throws Exception {
+    @Test void duplicateInputsDoNotCreateAdditionalCases() throws Exception {
         JSONObject config = config(List.of(definition("sample.first", "XML")));
         List<Map<String, Object>> scenarios = scenes(2);
         for (var scene : scenes(2)) {
             Map<String, Object> duplicate = new LinkedHashMap<>(scene); duplicate.put("name", "重复-" + scene.get("name"));
             scenarios.add(duplicate);
         }
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenarios)));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenarios)));
         var result = run(config);
         assertEquals(2, result.queries()); assertEquals(0, result.exitCode());
         assertTrue(report(result).getJSONArray("diagnostics").isEmpty());
     }
 
-    @Test void complexNonXmlQueriesUseTheSameLimit() throws Exception {
+    @Test void complexNonXmlQueriesAlsoRetainAllInputs() throws Exception {
         JSONObject config = config(List.of(definition("sample.first", "PROVIDER")));
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenes(20))));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenes(20))));
         var result = run(config);
-        assertEquals(10, result.queries()); assertEquals(0, result.exitCode());
-        assertTrue(report(result).toString().contains("SCENARIO_LIMIT"));
+        assertEquals(20, result.queries()); assertEquals(0, result.exitCode());
+        assertFalse(report(result).toString().contains("SCENARIO_LIMIT"));
     }
 
-    @Test void explorationShortageIsNormalTruncationWithoutPadding() throws Exception {
+    @Test void allExplicitParameterInputsAreEvaluated() throws Exception {
         JSONObject config = config(List.of(definition("sample.first", "XML")));
-        config.put("maxCandidateAttempts", 2);
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenes(20))));
+
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenes(20))));
         var result = run(config);
-        assertEquals(2, result.queries()); assertEquals(0, result.exitCode());
-        assertTrue(report(result).toString().contains("ATTEMPT_LIMIT"));
+        assertEquals(20, result.queries()); assertEquals(0, result.exitCode());
+        assertFalse(report(result).toString().contains("ATTEMPT_LIMIT"));
     }
 
     @Test void rejectedInputsDoNotConsumeQuantityAndTheirErrorsRemainVisible() throws Exception {
@@ -100,11 +107,11 @@ class StatementQuantityTest {
         List<Map<String, Object>> scenarios = scenes(20);
         scenarios.add(0, Map.of("name", "占位符数量错误", "parameters", List.of(
                 Map.of("jdbcType", "INTEGER", "value", 1), Map.of("jdbcType", "INTEGER", "value", 2))));
-        config.put("statements", Map.of("sample.first", Map.of("scenarios", scenarios)));
+        inputFixture.generation(Map.of("sample.first", Map.of("scenarios", scenarios)));
         var result = run(config);
-        assertEquals(10, result.queries()); assertEquals(2, result.exitCode());
+        assertEquals(20, result.queries()); assertEquals(2, result.exitCode());
         assertTrue(report(result).toString().contains("CANDIDATE_REJECTED"));
-        assertTrue(report(result).toString().contains("SCENARIO_LIMIT"));
+        assertFalse(report(result).toString().contains("SCENARIO_LIMIT"));
     }
 
     private JSONObject config(List<Map<String, Object>> definitions) throws Exception {
@@ -129,10 +136,10 @@ class StatementQuantityTest {
 
     private ManifestGeneration.Result run(JSONObject config) throws Exception {
         Path file = temporary.resolve("generator.json"); JsonSupport.write(file, config);
-        return new ManifestGeneration().run(GeneratorConfig.read(file));
+        return new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(file)));
     }
 
     private JSONObject report(ManifestGeneration.Result result) throws Exception {
-        return JsonSupport.object(JsonSupport.read(result.directory().resolve("coverage.json")), "覆盖报告");
+        return JsonSupport.object(JSONObject.parseObject(new JSONObject(result.evidence()).toJSONString()), "覆盖报告");
     }
 }

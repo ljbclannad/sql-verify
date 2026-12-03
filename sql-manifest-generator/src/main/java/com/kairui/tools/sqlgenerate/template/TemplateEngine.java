@@ -5,6 +5,7 @@ import com.kairui.tools.sqlgenerate.input.XmlResources;
 import com.kairui.tools.sqlgenerate.parameter.ParameterCodec;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
 
+import com.kairui.tools.sqlquery.EmptyConjunction;
 import com.kairui.tools.sqlquery.QueryParameter;
 import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.ParameterMapping;
@@ -66,7 +67,7 @@ public final class TemplateEngine {
         }
         public List<XmlEvaluation.Event> events() { return events; }
     }
-    public record Expansion(List<Map<String, Object>> scenarios, boolean truncated) { }
+    public record Expansion(List<Map<String, Object>> scenarios) { }
 
     public static Plan plan(ExtractionCatalog.Definition definition) throws Exception {
         return plan(definition, XmlResources.empty());
@@ -164,35 +165,43 @@ public final class TemplateEngine {
                 aliases, bindInputs, tables.size() == 1 ? tables.iterator().next() : "", dynamic, Map.copyOf(xmlEvidence), XmlEvaluation.catalog(script));
     }
 
-    /** 生成有限参数域；起始参数保留在首位，额外场景按求值预算截断。 */
-    public static Expansion expand(Plan plan, Map<String, Object> baseline, int attempts) {
+    /** 生成有限参数域；起始参数保留在首位，所有生成场景参与求值。 */
+    public static Expansion expand(Plan plan, Map<String, Object> baseline) {
+        return expand(plan, baseline, true);
+    }
+
+    /** 自动采样按单参数取值域补充结构；关联条件组合交由 QuerySeeds 按依赖探索。 */
+    public static Expansion independentValues(Plan plan, Map<String, Object> baseline) {
+        return expand(plan, baseline, false);
+    }
+
+    private static Expansion expand(Plan plan, Map<String, Object> baseline, boolean combine) {
         List<Map<String, Object>> result = new ArrayList<>();
         result.add(new LinkedHashMap<>(baseline));
         Map<String, List<Object>> finite = domains(plan, baseline);
         List<String> paths = new ArrayList<>(finite.keySet());
         List<List<Object>> domains = new ArrayList<>(finite.values());
-        if (paths.isEmpty()) return new Expansion(result, false);
+        if (paths.isEmpty()) return new Expansion(result);
         Set<Map<String, Object>> seen = new LinkedHashSet<>(result);
-        // 先覆盖单个参数的不同域，再组合；小预算不会只消耗在最后一个路径的重复变化上。
+        // 先覆盖单个参数的不同域；显式场景再组合相关取值。
         for (int i = 0; i < paths.size(); i++) {
             for (Object value : domains.get(i)) {
                 Map<String, Object> candidate = new LinkedHashMap<>(baseline); candidate.put(paths.get(i), value);
                 if (seen.add(candidate)) {
-                    if (result.size() >= attempts) return new Expansion(result, true);
                     result.add(candidate);
                 }
             }
         }
+        if (!combine) return new Expansion(result);
         int[] indexes = new int[paths.size()];
         while (advance(indexes, domains)) {
             Map<String, Object> candidate = new LinkedHashMap<>(baseline);
             for (int i = 0; i < paths.size(); i++) candidate.put(paths.get(i), domains.get(i).get(indexes[i]));
             if (seen.add(candidate)) {
-                if (result.size() >= attempts) return new Expansion(result, true);
                 result.add(candidate);
             }
         }
-        return new Expansion(result, false);
+        return new Expansion(result);
     }
 
     /** 共用有限域规则；自动结构探索可聚焦条件依赖，显式基准的展开顺序保持不变。 */
@@ -241,22 +250,42 @@ public final class TemplateEngine {
         return false;
     }
 
-    /** 以类型化参数求值模板，通过离线 PreparedStatement 代理捕获 JDBC 绑定顺序和动态标签事件，不执行 SQL。 */
+    /** 以类型化参数求值模板；重复使用同一计划时可创建 Binder 复用已编译的 SqlSource。 */
     public static Bound bind(Plan plan, Map<String, Object> typed) throws Exception {
-        XmlEvaluation evaluation = new XmlEvaluation();
-        try { return bindOnce(plan, typed, evaluation); }
-        catch (Exception error) { throw new EvaluationFailure(error, evaluation.events()); }
+        return new Binder(plan).bind(typed);
+    }
+
+    /** 单模板绑定会话；只复用编译结果，每次求值的参数、BoundSql 和事件独立。 */
+    public static final class Binder {
+        private final Plan plan;
+        private final Configuration configuration = new Configuration();
+        private final XmlEvaluation evaluation = new XmlEvaluation();
+        private SqlSource source;
+
+        public Binder(Plan plan) { this.plan = plan; }
+
+        public synchronized Bound bind(Map<String, Object> typed) throws Exception {
+            evaluation.reset();
+            try { return bindOnce(plan, typed, this); }
+            catch (Exception error) { throw new EvaluationFailure(error, evaluation.events()); }
+        }
+
+        private SqlSource source() throws Exception {
+            if (source == null) source = evaluation.source(configuration, plan);
+            return source;
+        }
     }
 
     @SuppressWarnings("unchecked")
-    private static Bound bindOnce(Plan plan, Map<String, Object> typed, XmlEvaluation evaluation) throws Exception {
+    private static Bound bindOnce(Plan plan, Map<String, Object> typed, Binder binder) throws Exception {
+        XmlEvaluation evaluation = binder.evaluation;
         // 输入约束先于任何模板节点求值；显式空列表拒绝，不改为 null，也不伪造 if/foreach 触达事件。
         for (String path : plan.nonNullPaths()) {
             if (typed.get(path) instanceof List<?> list && list.isEmpty()) {
                 throw new IllegalArgumentException("非 null 判断使用的集合参数不允许空列表：" + path + "；请提供 null 或非空列表，模板尚未求值");
             }
         }
-        Configuration configuration = new Configuration();
+        Configuration configuration = binder.configuration;
         Map<String, Object> values = new LinkedHashMap<>();
         for (var entry : typed.entrySet()) {
             Object raw = entry.getValue();
@@ -266,7 +295,7 @@ public final class TemplateEngine {
         }
         Object root = typed.size() == 1 && typed.containsKey("$value")
                 ? ((QueryParameter) typed.get("$value")).value() : values;
-        SqlSource source = evaluation.source(configuration, plan);
+        SqlSource source = binder.source();
         BoundSql bound = source.getBoundSql(root);
         Map<Integer, QueryParameter> captured = new LinkedHashMap<>();
         Map<Integer, JDBCType> nullTypes = new LinkedHashMap<>();
@@ -325,7 +354,9 @@ public final class TemplateEngine {
             }
             return rootPath(plan.bindInputs().getOrDefault(property, property));
         }).toList();
-        return new Bound(bound.getSql(), List.copyOf(parameters), evaluation.events(), parameterPaths);
+        // 动态模板可能重新拼出空分组，按提取阶段的同一规则跳过。
+        String sql = plan.dynamic() ? EmptyConjunction.remove(bound.getSql()) : bound.getSql();
+        return new Bound(sql, List.copyOf(parameters), evaluation.events(), parameterPaths);
     }
 
     /** 点分叶子也证明父对象存在；已显式置 null 的父对象不再要求补齐子字段。 */

@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -47,34 +46,38 @@ class VerificationConfigTest {
         assertFalse(config.toString().contains("source-secret"));
     }
 
-    @Test void rejectsInvalidLimitsAndTypes() throws Exception {
-        for (Map.Entry<String, Object> invalid : Map.<String, Object>of("rows", 0, "queryTimeoutSeconds", 1.5,
-                "maxResultBytes", -1).entrySet()) {
-            Map<String, Object> config = config();
-            config.put(invalid.getKey(), invalid.getValue());
-            assertThrows(IllegalArgumentException.class, () -> read(config,
-                    Map.of("SOURCE_SECRET", "source-secret", "TARGET_SECRET", "target-secret")));
+    @Test void rejectsAllRemovedOptionsInsteadOfSilentlyChangingCoverage() throws Exception {
+        Map<String, String> environment = Map.of("SOURCE_SECRET", "source-secret", "TARGET_SECRET", "target-secret");
+        Map<String, Object> removed = new LinkedHashMap<>();
+        removed.put("rows", 30);
+        removed.put("queryTimeoutSeconds", 30);
+        removed.put("maxResultBytes", 1024);
+        removed.put("queryIds", List.of());
+        removed.put("concurrency", 2);
+        removed.put("caseIds", List.of());
+        removed.put("allowedTables", List.of("orders"));
+        removed.put("comparison", Map.of());
+        removed.put("datasource", source("SOURCE_SECRET"));
+        for (Map.Entry<String, Object> field : removed.entrySet()) {
+            Map<String, Object> json = config();
+            json.put(field.getKey(), field.getValue());
+            IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                    () -> read(json, environment), field.getKey());
+            assertTrue(error.getMessage().contains("未知字段"), field.getKey());
         }
     }
 
-    @Test void acceptsConcurrencyWithinRangeAndRejectsInvalidTypes() throws Exception {
+    @Test void requiresBothDatasourcesAndNeverFallsBackToSingleDatabase() throws Exception {
         Map<String, String> environment = Map.of("SOURCE_SECRET", "source-secret", "TARGET_SECRET", "target-secret");
-        for (int value : List.of(1, 2, 4, 8, 9, 16, 17, 24, 32)) {
+        for (String side : List.of("source", "target")) {
             Map<String, Object> json = config();
-            json.put("concurrency", value);
-            assertEquals(value, read(json, environment).concurrency());
-        }
-        for (Object value : List.of(0, -1, 33, 1.5, "2", true)) {
-            Map<String, Object> json = config();
-            json.put("concurrency", value);
+            json.put("datasources", Map.of(side, source("SOURCE_SECRET")));
             assertThrows(IllegalArgumentException.class, () -> read(json, environment));
         }
-        Map<String, Object> json = config();
-        json.put("concurrency", null);
-        // 明确保留 null 字段，避免序列化时省略它而误测成默认值。
-        Path path = directory.resolve("null-concurrency.json");
-        Files.writeString(path, "{\"queries\":\"queries.json\",\"output\":\"output\",\"concurrency\":null,\"datasources\":{}}");
-        assertThrows(IllegalArgumentException.class, () -> VerificationConfig.read(path, environment));
+        VerificationConfig config = read(config(), environment);
+        assertFalse(config.singleMode());
+        assertEquals("source", config.source().name());
+        assertEquals("target", config.target().name());
     }
 
     @Test void rejectsUnknownFieldsAndMissingCredentials() throws Exception {
@@ -113,7 +116,6 @@ class VerificationConfigTest {
         Map<String, Object> json = config();
         json.remove("queries");
         json.put("dmlCases", "queries.json");
-        json.put("allowedTables", List.of("orders"));
         VerificationConfig dml = read(json, environment);
         assertEquals(directory.resolve("queries.json"), dml.dmlCases());
         assertEquals(null, dml.queries());
@@ -128,20 +130,4 @@ class VerificationConfigTest {
         }
     }
 
-    @Test void readsQueryComparisonDeclarationsAndRejectsInvalidIdsOrFields() throws Exception {
-        Map<String, String> environment = Map.of("SOURCE_SECRET", "source-secret", "TARGET_SECRET", "target-secret");
-        Map<String, Object> json = config();
-        json.put("comparison", Map.of("orderedQueryIds", List.of("q"), "stableRangeQueryIds", List.of("q"),
-                "expectedEmptyQueryIds", List.of("empty")));
-        VerificationConfig result = read(json, environment);
-        assertEquals(Set.of("q"), result.comparison().orderedQueryIds());
-        for (Object invalid : List.of("UNORDERED", Map.of("mode", "ORDERED"),
-                Map.of("orderedQueryIds", List.of("q", "q")), Map.of("expectedEmptyQueryIds", List.of(" ")),
-                Map.of("stableRangeQueryIds", "q"), Map.of("orderedQueryIds", List.of(1)))) {
-            json.put("comparison", invalid);
-            assertThrows(IllegalArgumentException.class, () -> read(json, environment));
-        }
-        assertThrows(IllegalArgumentException.class, () -> result.comparison().validate(Set.of("q")));
-        result.comparison().validate(Set.of("q", "empty"));
-    }
 }

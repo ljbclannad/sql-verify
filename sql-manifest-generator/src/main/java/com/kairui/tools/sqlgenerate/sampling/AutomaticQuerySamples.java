@@ -3,9 +3,8 @@ package com.kairui.tools.sqlgenerate.sampling;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.input.ExtractionCatalog;
 import com.kairui.tools.sqlgenerate.parameter.ParameterCodec;
-import com.kairui.tools.sqlgenerate.sql.SqlShape;
 import com.kairui.tools.sqlgenerate.sql.InvalidQueryStructure;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
+import com.kairui.tools.sqlgenerate.support.SamplingIssue;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 
@@ -30,30 +29,33 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
-/** 通用查询采样：从模板条件形成有界种子，按实际 SQL 的参数/列关系取关联样本，再重绑原模板。 */
+/** 通用查询采样：从模板条件形成结构种子，按实际 SQL 的参数/列关系取关联样本，再重绑原模板。 */
 public final class AutomaticQuerySamples {
-    public record Result(List<JSONObject> scenarios, Map<String, Object> evidence, List<String> gaps, List<GenerationLimit> limits) { }
+    public record Result(List<JSONObject> scenarios, Map<String, Object> evidence, List<String> gaps, List<SamplingIssue> issues) { }
     private static final String PROTOTYPE = "__SQL_SAMPLE_PROTOTYPE__";
 
     /** 依次准备结构种子、读取真实样本并汇总；各种子的失败独立记录，不终止其余种子。 */
     public static Result generate(ExtractionCatalog.Definition definition, TemplateEngine.Plan plan, GeneratorConfig.Profile profile,
                                   GeneratorConfig config, JdbcSamples samples) throws Exception {
-        SamplingRun run = new SamplingRun(plan, profile, config, samples);
+        SamplingRun run = new SamplingRun(definition, plan, profile, config, samples);
         run.prepareSeeds();
         run.sampleSeeds();
         return run.result();
     }
 
-    /** 单次查询采样状态：共享去重集合、读取证据和预算诊断，不跨运行缓存。 */
+    /** 单次查询采样状态：共享去重集合、读取证据和超时诊断，不跨运行缓存。 */
     private static final class SamplingRun {
+        private final ExtractionCatalog.Definition definition;
         private final TemplateEngine.Plan plan;
+        private final TemplateEngine.Binder binder;
         private final GeneratorConfig.Profile profile;
         private final GeneratorConfig config;
         private final JdbcSamples samples;
         private final boolean fixed;
         private final List<String> gaps = new ArrayList<>();
-        private final List<GenerationLimit> limits = new ArrayList<>();
+        private final List<SamplingIssue> issues = new ArrayList<>();
         private final List<JSONObject> scenarios = new ArrayList<>();
         private final Set<Map<String, Object>> seen = new LinkedHashSet<>();
         private final List<Map<String, Object>> reads = new ArrayList<>();
@@ -62,25 +64,27 @@ public final class AutomaticQuerySamples {
         private List<QuerySeeds.Seed> seeds;
         private Map<String, Object> seedCoverage;
 
-        private SamplingRun(TemplateEngine.Plan plan, GeneratorConfig.Profile profile,
+        private SamplingRun(ExtractionCatalog.Definition definition, TemplateEngine.Plan plan, GeneratorConfig.Profile profile,
                             GeneratorConfig config, JdbcSamples samples) {
+            this.definition = definition;
             this.plan = plan;
+            this.binder = new TemplateEngine.Binder(plan);
             this.profile = profile;
             this.config = config;
             this.samples = samples;
             this.fixed = plan.paths().isEmpty() && !plan.dynamic();
         }
 
-        /** 固定 SQL 使用位置占位种子，动态模板探索有限结构；占位值不作为真实样本输出。 */
+        /** 固定 SQL 使用匹配提取结构的参数路径；重复路径保留每个 JDBC 位置，旧输入按独立位置恢复。 */
         private void prepareSeeds() throws Exception {
             Map<String, Object> prototype = fixed ? Map.of() : prototype(plan, profile);
             if (fixed) {
-                int count = SqlShape.countParameters(plan.script()); List<QueryParameter> parameters = new ArrayList<>(); List<String> paths = new ArrayList<>();
-                for (int i = 0; i < count; i++) { parameters.add(new QueryParameter(JDBCType.VARCHAR, PROTOTYPE)); paths.add("position-" + i); }
+                List<String> paths = ProjectionParameters.paths(definition, plan.script());
+                List<QueryParameter> parameters = paths.stream().map(path -> new QueryParameter(JDBCType.VARCHAR, PROTOTYPE)).toList();
                 seeds = List.of(new QuerySeeds.Seed(prototype, new TemplateEngine.Bound(plan.script(), parameters, List.of(), paths)));
                 seedCoverage = Map.of("candidateAttempts", 1, "distinctSeeds", 1, "truncated", false, "unobserved", List.of());
             } else {
-                var exploration = QuerySeeds.explore(plan, prototype, config.maxAttempts());
+                var exploration = QuerySeeds.explore(plan, prototype);
                 seeds = exploration.seeds(); seedCoverage = exploration.evidence(); gaps.addAll(exploration.gaps());
             }
             if (seedCoverage.get("invalidQueries") instanceof List<?> invalidSeeds) {
@@ -92,15 +96,13 @@ public final class AutomaticQuerySamples {
             }
         }
 
-        /** 保持逐种子的异常边界；失败、超时和预算分别记录，继续处理后续种子。 */
+        /** 保持逐种子的异常边界；失败与超时分别记录，继续处理后续种子。 */
         private void sampleSeeds() {
             for (var seed : seeds) {
                 try {
                     sampleSeed(seed);
-                } catch (GenerationLimit limit) {
-                    limits.add(limit);
                 } catch (SQLTimeoutException timeout) {
-                    limits.add(new GenerationLimit("QUERY_TIMEOUT_LIMIT", "只读查询达到 queryTimeoutSeconds 超时预算"));
+                    issues.add(new SamplingIssue("QUERY_TIMEOUT_LIMIT", "只读数据库操作超时"));
                 } catch (Exception error) {
                     gaps.add(error instanceof IllegalArgumentException ? error.getMessage() : "自动只读采样失败（" + error.getClass().getSimpleName() + "），未视为空样本");
                 }
@@ -117,9 +119,10 @@ public final class AutomaticQuerySamples {
                 return;
             }
             if (bound.parameters().isEmpty()) {
-                add(scenarios, seen, seed.values(), fixed, List.of(), Map.of("basis", "NO_BOUND_PARAMETERS"), config.maxAttempts()); return;
+                add(scenarios, seen, seed.values(), fixed, List.of(), Map.of("basis", "NO_BOUND_PARAMETERS")); return;
             }
-            if (bound.parameterPaths().stream().anyMatch(path -> path.isEmpty() || path.startsWith("__frch_"))) {
+            // 固定 SQL 的 foreach 附加参数已是确定的位置身份；只有重放模板时才需要反推原集合路径。
+            if (bound.parameterPaths().stream().anyMatch(path -> path.isEmpty() || !fixed && path.startsWith("__frch_"))) {
                 throw new IllegalArgumentException("自动采样无法反推复杂 bind、foreach 索引或歧义别名的原参数");
             }
             QueryPages.Plan pagePlan = QueryPages.plan(bound, samples);
@@ -139,33 +142,35 @@ public final class AutomaticQuerySamples {
         /** 执行一个关联读取计划，先生成单行及相邻阈值场景，再生成多元素集合场景。 */
         private void sampleRead(QuerySeeds.Seed seed, TemplateEngine.Bound bound, QueryPages.Plan pagePlan,
                                 QuerySamplingPlan.Read read) throws Exception {
-            var sampled = read.sql().isEmpty() ? new JdbcSamples.RelationalSample(List.of(List.of()), false) : samples.relationalRows(read);
+            var sampled = read.sql().isEmpty() ? new JdbcSamples.RelationalSample(List.of(List.of())) : samples.relationalRows(read);
             List<List<QueryParameter>> rows = sampled.rows(); String fingerprint = JsonSupport.hash(read.sql());
             recordReadEvidence(read, sampled, fingerprint);
-            List<Map<String, Object>> rowValues = new ArrayList<>();
+            Set<Object> represented = new LinkedHashSet<>();
+            Set<List<QueryParameter>> aggregateBoundaries = aggregateBoundaries(read, rows);
             for (List<QueryParameter> row : rows) {
                 Map<String, Object> values = mapRowValues(seed, read, row);
-                var actual = rebound(plan, values, fixed, bound);
+                var actual = rebound(binder, values, fixed, bound);
                 Set<String> supported = new LinkedHashSet<>(read.paths().keySet());
                 if (pagePlan != null) supported.addAll(pagePlan.paths());
                 if (!supported.containsAll(actual.parameterPaths())) throw new IllegalArgumentException("重绑后激活了尚未恢复的参数来源");
-                rowValues.add(values);
+                // 实际绑定后的结构和参数语义均相同，增加业务记录不会增加兼容性用例。
+                if (!represented.add(List.of(actual.sql(), RepresentativeSamples.signature(actual.parameters()))) && !aggregateBoundaries.contains(row)) continue;
                 emitRowScenarios(bound, actual, values, read, fingerprint);
             }
-            if (!fixed) for (var values : multi(plan, rowValues)) {
-                emit(plan, values, false, TemplateEngine.bind(plan, values), samples, config, scenarios, seen,
+            if (!fixed) for (var values : multi(plan, rows, row -> mapRowValues(seed, read, row), binder)) {
+                emit(plan, values, false, binder.bind(values), samples, config, scenarios, seen,
                         Map.of("basis", "RELATIONAL_SAMPLE", "queryFingerprint", fingerprint, "scope", read.scope(), "collection", "MULTIPLE"));
             }
         }
 
-        /** 相同辅助查询只记录一次读取证据；空样本与读取截断分别保留。 */
+        /** 相同辅助查询只记录一次完整读取证据；空样本单独保留。 */
         private void recordReadEvidence(QuerySamplingPlan.Read read, JdbcSamples.RelationalSample sampled, String fingerprint) {
             if (!read.sql().isEmpty() && recorded.add(fingerprint)) reads.add(Map.of("queryFingerprint", fingerprint, "scope", read.scope(),
                     "sampleRows", sampled.rows().size(), "parameterColumns", read.paths().entrySet().stream().map(entry -> Map.of("path", entry.getKey(),
                             "columns", entry.getValue().stream().map(i -> read.cells().get(i).sql()).toList())).toList(),
-                    "truncated", sampled.truncated(), "status", sampled.rows().isEmpty() ? "EMPTY_SAMPLE" : "SAMPLED",
+                    "status", sampled.rows().isEmpty() ? "EMPTY_SAMPLE" : "SAMPLED",
                     "parameterBasis", read.parameterBasis(), "orderBasis", read.orderBasis(),
-                    "meaning", "辅助关系查询的固定前缀；最终查询是否返回行另见 sourceObservation"));
+                    "meaning", "辅助关系查询完整读取后按结构和参数语义选择代表样本；最终查询结果另见 sourceObservation"));
         }
 
         /** 把真实列值映射回参数路径；集合路径先使用单元素值，不改动原种子。 */
@@ -185,22 +190,21 @@ public final class AutomaticQuerySamples {
                     Map.of("basis", read.sql().isEmpty() ? "PAGE_CONTROL" : read.parameterBasis(), "queryFingerprint", fingerprint,
                             "scope", read.scope(), "orderBasis", read.orderBasis(), "collection", "SINGLE_OR_NONE"));
             for (var neighbor : QueryNeighbors.values(actual, values)) {
-                emit(plan, neighbor, fixed, rebound(plan, neighbor, fixed, bound), samples, config, scenarios, seen,
+                emit(plan, neighbor, fixed, rebound(binder, neighbor, fixed, bound), samples, config, scenarios, seen,
                         Map.of("basis", "RELATIONAL_BOUNDARY", "queryFingerprint", fingerprint, "scope", read.scope(),
                                 "meaning", "实际数值/时间样本的相邻阈值，最终查询是否命中另行探测"));
             }
         }
 
-        /** 仅在无缺口、无截断且所有实际读取均为空时确认源侧为空。 */
+        /** 仅在无缺口且所有完整读取均为空时确认源侧为空。 */
         private Result result() {
-            boolean structureTruncated = Boolean.TRUE.equals(seedCoverage.get("truncated"));
-            boolean sourceEmpty = scenarios.isEmpty() && gaps.isEmpty() && limits.isEmpty() && !structureTruncated && !reads.isEmpty()
-                    && reads.stream().allMatch(read -> "EMPTY_SAMPLE".equals(read.get("status")) && !Boolean.TRUE.equals(read.get("truncated")));
-            if (scenarios.isEmpty() && limits.isEmpty() && !sourceEmpty && !structureTruncated) gaps.add("没有可生成的自动查询样本");
+            boolean sourceEmpty = scenarios.isEmpty() && gaps.isEmpty() && issues.isEmpty() && !reads.isEmpty()
+                    && reads.stream().allMatch(read -> "EMPTY_SAMPLE".equals(read.get("status")));
+            if (scenarios.isEmpty() && issues.isEmpty() && !sourceEmpty) gaps.add("没有可生成的自动查询样本");
             return new Result(List.copyOf(scenarios), Map.of("seedAttempts", seedCoverage.get("candidateAttempts"), "seedCoverage", seedCoverage,
                     "scenarioCount", scenarios.size(), "reads", reads, "verification", "NOT_EXECUTED", "invalidQueries", invalidQueries,
                     "sourceDataStatus", sourceEmpty ? "EMPTY" : "NOT_CONFIRMED_EMPTY",
-                    "sampling", "参数列、关联固定条件、分组与分页边界由 SQL 和源侧数据恢复；控制值来自模板有限域"), gaps.stream().distinct().toList(), List.copyOf(limits));
+                    "sampling", "参数列、关联固定条件、分组与分页边界由 SQL 和源侧数据恢复；控制值来自模板有限域"), gaps.stream().distinct().toList(), List.copyOf(issues));
         }
 
     }
@@ -210,16 +214,16 @@ public final class AutomaticQuerySamples {
                              JdbcSamples samples, GeneratorConfig config, List<JSONObject> scenes, Set<Map<String, Object>> seen,
                              Map<String, Object> evidence) throws Exception {
         QueryPages.Plan pages = QueryPages.plan(bound, samples);
-        if (pages == null) { add(scenes, seen, values, fixed, bound.parameterPaths(), evidence, config.maxAttempts()); return; }
-        for (var page : QueryPages.pages(pages, bound, samples, config.pageSampleSize())) {
+        if (pages == null) { add(scenes, seen, values, fixed, bound.parameterPaths(), evidence); return; }
+        for (var page : QueryPages.pages(pages, bound, samples, 3)) {
             Map<String, Object> paged = new LinkedHashMap<>(values); paged.putAll(page.values());
             Map<String, Object> origin = new LinkedHashMap<>(evidence); origin.put("page", page.evidence());
-            add(scenes, seen, paged, fixed, bound.parameterPaths(), origin, config.maxAttempts());
+            add(scenes, seen, paged, fixed, bound.parameterPaths(), origin);
         }
     }
-    private static TemplateEngine.Bound rebound(TemplateEngine.Plan plan, Map<String, Object> values, boolean fixed,
+    private static TemplateEngine.Bound rebound(TemplateEngine.Binder binder, Map<String, Object> values, boolean fixed,
                                                 TemplateEngine.Bound original) throws Exception {
-        if (!fixed) return TemplateEngine.bind(plan, values);
+        if (!fixed) return binder.bind(values);
         return new TemplateEngine.Bound(original.sql(), original.parameterPaths().stream().map(path -> (QueryParameter) values.get(path)).toList(),
                 original.events(), original.parameterPaths());
     }
@@ -262,27 +266,58 @@ public final class AutomaticQuerySamples {
         return plan.collections().stream().map(TemplateEngine::rootPath).anyMatch(path::equals);
     }
 
-    /** 多元素集合只合并其余参数完全相同的关联样本，不混用不同姓名/机构/定位条件，不产生空数组。 */
-    private static List<Map<String, Object>> multi(TemplateEngine.Plan plan, List<Map<String, Object>> rows) {
+    /** 聚合阈值保留真实最小/最大值所在整行，维持相邻边界覆盖且不拆散关联参数。 */
+    private static Set<List<QueryParameter>> aggregateBoundaries(QuerySamplingPlan.Read read, List<List<QueryParameter>> rows) {
+        Set<List<QueryParameter>> result = new LinkedHashSet<>();
+        for (int index = 0; index < read.cells().size(); index++) {
+            if (!read.cells().get(index).sql().matches("(?is)(COUNT|SUM|AVG|MIN|MAX)\\(.*")) continue;
+            List<QueryParameter> minimum = null, maximum = null;
+            for (List<QueryParameter> row : rows) {
+                if (row.get(index).value() == null) continue;
+                if (minimum == null || compare(row.get(index).value(), minimum.get(index).value()) < 0) minimum = row;
+                if (maximum == null || compare(row.get(index).value(), maximum.get(index).value()) > 0) maximum = row;
+            }
+            if (minimum != null) result.add(minimum);
+            if (maximum != null) result.add(maximum);
+        }
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int compare(Object first, Object second) {
+        if (first instanceof Number && second instanceof Number) return new BigDecimal(first.toString()).compareTo(new BigDecimal(second.toString()));
+        return ((Comparable<Object>) first).compareTo(second);
+    }
+
+    /** 为每种实际结构与参数语义寻找真实不同值对；首个上下文只有一行时继续搜索后续上下文。 */
+    private static List<Map<String, Object>> multi(TemplateEngine.Plan plan, List<List<QueryParameter>> rows,
+                                                   Function<List<QueryParameter>, Map<String, Object>> mapper,
+                                                   TemplateEngine.Binder binder) throws Exception {
         List<Map<String, Object>> result = new ArrayList<>();
         for (String raw : plan.collections()) {
-            String path = TemplateEngine.rootPath(raw); Map<Map<String, Object>, List<QueryParameter>> groups = new LinkedHashMap<>();
-            for (Map<String, Object> row : rows) {
-                if (!(row.get(path) instanceof List<?> list)) continue;
-                Map<String, Object> key = new LinkedHashMap<>(row); key.remove(path);
-                List<QueryParameter> members = groups.computeIfAbsent(key, ignored -> new ArrayList<>());
-                for (Object member : list) if (!members.contains(member)) members.add((QueryParameter) member);
-            }
-            for (var group : groups.entrySet()) if (group.getValue().size() > 1) {
-                Map<String, Object> values = new LinkedHashMap<>(group.getKey()); values.put(path, List.copyOf(group.getValue())); result.add(values);
+            String path = TemplateEngine.rootPath(raw);
+            Map<Object, Map<Map<String, Object>, Object>> firstMembers = new LinkedHashMap<>();
+            Set<Object> completed = new LinkedHashSet<>();
+            for (List<QueryParameter> row : rows) {
+                Map<String, Object> values = mapper.apply(row);
+                if (!(values.get(path) instanceof List<?> members) || members.isEmpty()) continue;
+                var bound = binder.bind(values);
+                Object semantic = List.of(bound.sql(), RepresentativeSamples.signature(bound.parameters()));
+                if (completed.contains(semantic)) continue;
+                Map<String, Object> context = new LinkedHashMap<>(values); context.remove(path);
+                Object first = firstMembers.computeIfAbsent(semantic, ignored -> new LinkedHashMap<>()).putIfAbsent(context, members.get(0));
+                if (first == null || first.equals(members.get(0))) continue;
+                values.put(path, List.of(first, members.get(0)));
+                result.add(values);
+                completed.add(semantic);
+                firstMembers.remove(semantic);
             }
         }
         return result;
     }
     private static void add(List<JSONObject> scenes, Set<Map<String, Object>> seen, Map<String, Object> values, boolean fixed,
-                            Object rawPaths, Map<String, Object> evidence, int limit) {
+                            Object rawPaths, Map<String, Object> evidence) {
         if (!seen.add(values)) return;
-        if (scenes.size() >= limit) throw new GenerationLimit("QUERY_CANDIDATE_LIMIT", "自动采样场景达到候选预算，剩余样本未生成");
         JSONObject scene = new JSONObject(); scene.put("name", "auto-" + (scenes.size() + 1)); scene.put("samplingEvidence", evidence);
         if (fixed) {
             @SuppressWarnings("unchecked") List<String> paths = (List<String>) rawPaths;

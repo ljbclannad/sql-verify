@@ -42,10 +42,10 @@ public class VerificationConcurrencyTest {
     private static final Map<String, OrderedProbe> ORDER_PROBES = new ConcurrentHashMap<>();
     @TempDir Path directory;
 
-    private VerificationConfig config(int concurrency, List<String> ids) {
+    private VerificationConfig config(int concurrency) {
         String name = UUID.randomUUID().toString();
         return new VerificationConfig(directory.resolve("queries.json"), directory.resolve("output"), 30, 15,
-                16 * 1024, ids,
+                16 * 1024,
                 new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:source" + name,
                         "sa", "source-secret", 1000, 5000),
                 new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:target" + name,
@@ -62,7 +62,7 @@ public class VerificationConcurrencyTest {
     /** 每个线程的首次调用必须与其余线程会合，串行执行无法通过此场景。 */
     @Test void twoAndFourWorkersActuallyExecuteOverlappingQueriesAndPersistEachIdOnce() throws Exception {
         for (int concurrency : List.of(2, 4)) {
-            VerificationConfig config = config(concurrency, List.of());
+            VerificationConfig config = config(concurrency);
             String token = UUID.randomUUID().toString();
             OverlapProbe probe = new OverlapProbe(concurrency);
             PROBES.put(token, probe);
@@ -86,7 +86,7 @@ public class VerificationConcurrencyTest {
                 assertEquals(concurrency, execution.getIntValue("requestedConcurrency"));
                 assertEquals(concurrency, execution.getIntValue("actualConcurrency"));
                 assertEquals(concurrency, execution.getIntValue("maxUnconfirmedQueries"));
-                assertEquals("PERSISTED", execution.getString("resultOrder"));
+                assertEquals("FAILURES_FIRST", execution.getString("resultOrder"));
                 assertEquals(concurrency, probe.threads.size());
                 assertEquals(concurrency, probe.awaitedThreads.size());
                 Set<Integer> workers = new HashSet<>();
@@ -129,7 +129,7 @@ public class VerificationConcurrencyTest {
 
     /** 第一条查询在第三条读取到第二条落盘证据后才能完成，确定性检验乱序及工作线程落盘确认。 */
     @Test void laterCompletedQueryPersistsWithoutWaitingForBlockedEarlierSequence() throws Exception {
-        VerificationConfig config = config(2, List.of());
+        VerificationConfig config = config(2);
         String token = UUID.randomUUID().toString();
         OrderedProbe probe = new OrderedProbe(config.output());
         ORDER_PROBES.put(token, probe);
@@ -171,7 +171,7 @@ public class VerificationConcurrencyTest {
         } else if (!probe.precedingEvidenceObserved) {
             Path journal;
             try (Stream<Path> paths = Files.list(probe.output)) {
-                journal = paths.findFirst().orElseThrow().resolve("queries.jsonl");
+                journal = paths.findFirst().orElseThrow().resolve(".queries.jsonl.tmp");
             }
             // 第一条仍阻塞，当前第三条尚未交付，文件中应恰好存在已经确认的第二条。
             List<String> lines = Files.readAllLines(journal);
@@ -192,25 +192,25 @@ public class VerificationConcurrencyTest {
         OrderedProbe(Path output) { this.output = output; }
     }
 
-    @Test void smallSelectedManifestLowersConcurrencyAndKeepsLogicalSequence() throws Exception {
-        VerificationRun.Result result = run(config(4, List.of("one")),
-                List.of(query("ignored", "SELECT 0"), query("one", "SELECT 1")));
+    @Test void singleQueryManifestLowersConcurrencyAndKeepsLogicalSequence() throws Exception {
+        VerificationRun.Result result = run(config(4),
+                List.of(query("one", "SELECT 1")));
         assertTrue(result.executionSuccessful());
         JSONObject report = reportAndJournalAgree(result);
         assertEquals(1, result.queryCount());
         assertEquals(4, report.getJSONObject("execution").getIntValue("requestedConcurrency"));
         assertEquals(1, report.getJSONObject("execution").getIntValue("actualConcurrency"));
-        assertEquals("LOGICAL", report.getJSONObject("execution").getString("resultOrder"));
+        assertEquals("FAILURES_FIRST", report.getJSONObject("execution").getString("resultOrder"));
         assertEquals(1, report.getJSONObject("execution").getIntValue("maxUnconfirmedQueries"));
         assertEquals(1, report.getJSONArray("queries").getJSONObject(0).getIntValue("sequence"));
         assertEquals(1, report.getJSONArray("queries").getJSONObject(0).getIntValue("workerId"));
-        assertEquals(2, report.getJSONObject("summary").getIntValue("manifestQueries"));
+        assertEquals(1, report.getJSONObject("summary").getIntValue("reportedQueries"));
     }
 
     @Test void defaultConstructorUsesSixteenWorkersAndPreservesLogicalSequences() throws Exception {
-        VerificationConfig explicit = config(4, List.of());
+        VerificationConfig explicit = config(4);
         VerificationConfig config = new VerificationConfig(explicit.queries(), explicit.output(), explicit.rows(),
-                explicit.queryTimeoutSeconds(), explicit.maxResultBytes(), explicit.queryIds(),
+                explicit.queryTimeoutSeconds(), explicit.maxResultBytes(),
                 explicit.source(), explicit.target());
         List<Map<String, Object>> queries = new ArrayList<>();
         for (int index = 1; index <= 32; index++) queries.add(query("q" + index, "SELECT " + index));
@@ -220,7 +220,7 @@ public class VerificationConcurrencyTest {
         assertEquals(16, config.concurrency());
         assertEquals(16, report.getJSONObject("execution").getIntValue("requestedConcurrency"));
         assertEquals(16, report.getJSONObject("execution").getIntValue("actualConcurrency"));
-        assertEquals("PERSISTED", report.getJSONObject("execution").getString("resultOrder"));
+        assertEquals("FAILURES_FIRST", report.getJSONObject("execution").getString("resultOrder"));
         assertEquals(32, result.queryCount());
         for (Object item : report.getJSONArray("queries")) {
             JSONObject entry = (JSONObject) item;
@@ -229,11 +229,11 @@ public class VerificationConcurrencyTest {
     }
 
     @Test void emptyAndInvalidInputsNeverLoadDriverAndKeepInputFailureStatistics() throws Exception {
-        VerificationConfig original = config(4, List.of());
+        VerificationConfig original = config(4);
         VerificationConfig.DataSource unavailable = new VerificationConfig.DataSource("source", "missing.Driver",
                 original.source().jdbcUrl(), "sa", "source-secret", 1000, 5000);
         VerificationConfig config = new VerificationConfig(original.queries(), original.output(), original.rows(),
-                original.queryTimeoutSeconds(), original.maxResultBytes(), List.of(), unavailable, unavailable, 4);
+                original.queryTimeoutSeconds(), original.maxResultBytes(), unavailable, unavailable, 4);
         for (List<Map<String, Object>> queries : List.of(List.<Map<String, Object>>of(),
                 List.of(query("write", "DELETE FROM patient"), query("missing-args", "SELECT ?")))) {
             VerificationRun.Result result = run(config, queries);
@@ -254,38 +254,36 @@ public class VerificationConcurrencyTest {
         }
     }
 
-    @Test void concurrentTypedInputsErrorsAndSelectionKeepReportAccountingAndSecrets() throws Exception {
+    @Test void concurrentTypedInputsAndErrorsKeepAllEntriesAccountingAndSecrets() throws Exception {
         Map<String, Object> nullParameter = new LinkedHashMap<>();
         nullParameter.put("jdbcType", "VARCHAR");
         nullParameter.put("value", null);
-        List<Map<String, Object>> queries = List.of(query("ignored", "SELECT missing_ignored_column"),
+        List<Map<String, Object>> queries = List.of(query("first-error", "SELECT missing_first_column"),
                 query("input-error", "SELECT ?"), query("sql-error", "SELECT missing_smoke_column"),
                 Map.of("id", "typed", "sql", "SELECT CAST(? AS DECIMAL(30,4)), CAST(? AS VARCHAR)",
                         "parameters", List.of(Map.of("jdbcType", "DECIMAL", "value", "1234567890123456789.1250"), nullParameter)),
                 Map.of("id", "secret", "sql", "SELECT CAST(? AS VARCHAR)",
                         "parameters", List.of(Map.of("jdbcType", "VARCHAR", "value", "source-secret target-secret"))));
-        VerificationRun.Result result = run(config(4, List.of("input-error", "sql-error", "typed", "secret")), queries);
+        VerificationRun.Result result = run(config(4), queries);
         JSONObject report = reportAndJournalAgree(result);
         assertFalse(result.successful());
-        assertEquals(4, result.queryCount());
+        assertEquals(5, result.queryCount());
         assertEquals(1, result.invalidQueries());
-        assertEquals(2, result.failedSides());
+        assertEquals(4, result.failedSides());
         JSONObject summary = report.getJSONObject("summary");
-        assertEquals(5, summary.getIntValue("manifestQueries"));
-        assertEquals(4, summary.getIntValue("selectedQueries"));
-        assertEquals(3, summary.getIntValue("validQueries"));
+        assertEquals(2, summary.getIntValue("reportedQueries"));
+        assertFalse(summary.containsKey("validQueries"));
         assertEquals(4, summary.getIntValue("successfulSides"));
-        assertEquals(3, report.getJSONObject("execution").getIntValue("actualConcurrency"));
+        assertEquals(4, report.getJSONObject("execution").getIntValue("actualConcurrency"));
         Map<String, JSONObject> entries = new LinkedHashMap<>();
         report.getJSONArray("queries").forEach(item -> entries.put(((JSONObject) item).getString("id"), (JSONObject) item));
-        assertEquals(Set.of("input-error", "sql-error", "typed", "secret"), entries.keySet());
-        assertEquals(1, entries.get("input-error").getIntValue("sequence"));
+        assertEquals(Set.of("typed", "secret"), entries.keySet());
         for (String side : List.of("source", "target")) {
             JSONObject typed = entries.get("typed").getJSONObject(side);
             assertEquals("SUCCESS", typed.getString("status"));
             assertEquals("1234567890123456789.1250", typed.getJSONArray("rows").getJSONArray(0).getBigDecimal(0).toPlainString());
             assertEquals(null, typed.getJSONArray("rows").getJSONArray(0).get(1));
-            assertEquals("PREPARE", entries.get("sql-error").getJSONObject(side).getJSONObject("error").getString("stage"));
+
         }
         JSONObject parameter = entries.get("typed").getJSONArray("parameters").getJSONObject(1);
         assertTrue(parameter.containsKey("value"));
@@ -297,7 +295,7 @@ public class VerificationConcurrencyTest {
             assertEquals(expected, entry.getJSONObject("comparison").getString("status"));
         }
         assertTrue(report.getBooleanValue("comparisonImplemented"));
-        for (Path file : List.of(result.report(), result.report().resolveSibling("queries.jsonl"))) {
+        for (Path file : List.of(result.report())) {
             String text = Files.readString(file);
             assertFalse(text.contains("source-secret"));
             assertFalse(text.contains("target-secret"));
@@ -328,25 +326,22 @@ public class VerificationConcurrencyTest {
         return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
     }
 
-    /** 小清单直接解析最终报告，核对其与每行证据完全一致，并校验身份没有重复。 */
+    /** 小清单解析最终报告，校验每条身份唯一且临时日志已经清理。 */
     private JSONObject reportAndJournalAgree(VerificationRun.Result result) throws IOException {
         JSONObject report = JSON.parseObject(Files.readString(result.report()));
         JSONArray entries = report.getJSONArray("queries");
-        List<String> journal;
-        try (Stream<String> lines = Files.lines(result.report().resolveSibling("queries.jsonl"))) { journal = lines.toList(); }
-        assertEquals(result.queryCount(), entries.size());
-        assertEquals(entries.size(), journal.size());
+        assertFalse(Files.exists(result.report().resolveSibling(".queries.jsonl.tmp")));
+        assertTrue(entries.size() <= result.queryCount());
         Set<String> ids = new HashSet<>();
         Set<Integer> sequences = new HashSet<>();
         for (int index = 0; index < entries.size(); index++) {
             JSONObject entry = entries.getJSONObject(index);
-            assertEquals(JSON.parseObject(journal.get(index)), entry);
             assertNotNull(entry.getString("id"));
             assertTrue(ids.add(entry.getString("id")), "同一查询重复落盘");
             assertTrue(sequences.add(entry.getIntValue("sequence")), "逻辑序号重复");
-            assertTrue(entry.getIntValue("sequence") >= 1 && entry.getIntValue("sequence") <= entries.size());
+            assertTrue(entry.getIntValue("sequence") >= 1 && entry.getIntValue("sequence") <= result.queryCount());
         }
-        assertEquals(entries.size(), report.getJSONObject("summary").getIntValue("selectedQueries"));
+        assertEquals(entries.size(), report.getJSONObject("summary").getIntValue("reportedQueries"));
         return report;
     }
 }

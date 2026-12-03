@@ -27,10 +27,10 @@ class DmlTableCheckTest {
         return new DmlManifestReader().read(Path.of("../examples/verifier/dml-cases.design.json")).cases().get(index);
     }
     private static void check(Connection connection, DmlCase query, DmlTableCheck.Cache cache) throws SQLException {
-        DmlTableCheck.check(connection, DmlGuard.check(query, 30), query, List.of("demo_order"), 5, cache);
+        DmlTableCheck.check(connection, DmlGuard.check(query, 30), query, 5, cache);
     }
 
-    @Test void cachedStructureDoesNotSkipParameterOrWhitelistChecks() throws Exception {
+    @Test void cachedStructureDoesNotSkipParameterOrProbeTableChecks() throws Exception {
         try (Fixture fixture = new Fixture()) {
             var cache = new DmlTableCheck.Cache();
             check(fixture.connection, example(0), cache);
@@ -38,8 +38,10 @@ class DmlTableCheckTest {
             DmlCase invalid = new DmlCase(update.id(), update.sql(),
                     List.of(update.parameters().get(0), new QueryParameter(JDBCType.INTEGER, 9999)), 1, update.probe());
             assertThrows(SQLException.class, () -> check(fixture.connection, invalid, cache));
-            assertThrows(SQLException.class, () -> DmlTableCheck.check(fixture.connection,
-                    DmlGuard.check(update, 30), update, List.of(), 5, cache));
+            fixture.execute("CREATE TABLE other_order(id INTEGER PRIMARY KEY,status VARCHAR,amount DECIMAL)");
+            DmlCase otherTable = new DmlCase(update.id(), update.sql().replace("demo_order", "other_order"),
+                    update.parameters(), update.expectedAffectedRows(), update.probe());
+            assertThrows(SQLException.class, () -> check(fixture.connection, otherTable, cache));
         }
     }
 

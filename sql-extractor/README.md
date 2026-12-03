@@ -229,15 +229,21 @@ classpath 让类可以被加载，配置决定哪些扩展被启用。若项目�
 
 ## 参数职责
 
-提取器不再接受 `parameters` 配置或 `--parameters`，旧配置会明确报错。内部样例仅用于生成 SQL 结构，产物保留 `parameterMode: "SAMPLE"` 和问号，不输出真实执行参数。动态 XML 使用有限条件展开；执行参数、场景及写入预期统一在生成器中配置或通过源库只读采样准备。
+提取器不再接受 `parameters` 配置或 `--parameters`，旧配置会明确报错。内部样例仅用于生成 SQL 结构，产物保留 `parameterMode: "SAMPLE"` 和问号，不输出真实执行参数。动态 XML 使用有限条件展开；执行参数、场景及写入预期由输入定义的 `generation` 提供，或通过生成器源库只读采样准备。
 
-迁移旧配置时，删除提取配置中的 `parameters`，将参数需求改写为生成器的显式场景；生成器仍兼容历史 `CONFIGURED` 提取产物及其原参数文件，当前提取器不再生成该模式。
+动态 XML 展开后，若 `SELECT` 顶层 `WHERE` 拼出 `AND ()`，工具跳过这段空条件，保留其余筛选和参数顺序，并记录提取警告。生成器重放动态模板时使用同一规则。
+
+迁移旧配置时，删除提取配置中的 `parameters`，将参数需求写入输入 SQL 定义的 `generation.scenarios`；不再兼容历史 `CONFIGURED` 参数文件。
 
 ## 工作原理与支持边界
 
 ### 从业务定义取得参数化 SQL
 
 MP 注册和生成流程见前文。XML 支持常见 `if/choose/where/set/trim/foreach/bind`，不同参数得到的相同 SQL 结构会去重。
+
+动态组合优先探索非空集合，再探索空/null 集合边界，两轮共用 `max-combinations` 和安全求值上限。互斥、嵌套条件仍由 MyBatis 按真实参数组合求值；实际生成的空 `IN`、悬空 `OR` 等结构不自动修补，也不静默删除。达到上限时，`combinationsComplete` 为 `false`，`combinationWarnings` 说明集合边界尚未完整展开；非空优先仅调整有限候选域的覆盖顺序，不表示所有边界已覆盖。
+
+顶层和 XML 变体的 `parameterPaths` 按问号顺序保存 MyBatis 属性路径，例如 `["dto.type", "dto.type"]`，供生成器识别同一参数在 SELECT 表达式和条件中的重复引用。它不包含样例值，也不代表参数已经绑定；foreach 保留本次展开的 `__frch_...` 局部路径，不承诺跨变体身份一致。无法恢复参数映射的源码 Wrapper 场景保留空列表。
 
 这能发现多种条件结构，但不会穷举所有参数或执行路径。复杂 OGNL、任意循环、运行时上下文和无法确定的 `${...}` 会形成缺口；不能可靠生成 SQL 的定义跳过并说明原因。Provider、参数构造及业务扩展入口可能执行业务代码，因此需接入可信项目。
 
@@ -268,13 +274,27 @@ userMapper.update(null, wrapper);
 
 首批仅恢复 `set` 赋值与 AND 连接的 `eq` 条件，布尔开关须为字面量。必须同时存在有效赋值和条件；拒绝非空实体混用、显式 null、重复列、修改主键或条件列、`setSql/apply`、运行时开关、分支循环和无法恢复的跨方法状态。自定义 Service 父类的泛型继承不递归推导。其他更新形式保留缺口，不生成无条件更新；不新增 Wrapper 删除支持。
 
-提取成功不证明定位唯一。生成器和验证器继续核查完整主键/唯一键、表白名单、类型与前后预期；不满足受控 DML 要求的更新不会成为通过用例。普通 XML DELETE、MP `deleteById` 等非 Wrapper 删除沿用原流程。
+提取成功不证明定位唯一。生成器和验证器继续核查完整主键/唯一键、精确表范围、类型与前后预期；不满足受控 DML 要求的更新不会成为通过用例。普通 XML DELETE、MP `deleteById` 等非 Wrapper 删除沿用原流程。
 
-### 表名与保留字处理
+### 表名、保留字与方言处理
 
 通过 `ServiceLoader` 加载 `SqlExtractionAdapter`，按定义范围改写模板及全部变体中的表名；失败时跳过，`tableNameAdaptation` 记录变化和模板指纹。内置 AIMB 适配器只作用于 `com.kairui.aimb.` 定义，复用业务动态表名处理器；普通项目不受其规则影响。它不执行完整业务插件链，也不补造未知上下文。
 
-提取器还为识别出的未引用 MySQL 8.0 保留字表名、字段名补反引号。已有引号、字符串、注释和参数路径保持原样；别名、Java 原文及解析器无法识别的片段不自动处理。这是 SQL 整理，数据库语法是否可执行仍需后续验证。
+提取器还为识别出的未引用 MySQL 保留字表名、字段名与别名补反引号，包括 `sql`、`describe`、`show`、`key`、`read`、`usage`、`force`。后续条件导致整条 SQL 无法解析时，仍会处理可独立解析的 `SELECT` 列清单。已有引号、字符串、注释和参数路径保持原样，未限定的 `FROM DUAL` 保持伪表语法。Java 静态源码片段按原文输出。
+
+AIMB 适配器同时应用下列 MySQL 转换，无需新增配置，普通项目不应用这些方言规则：
+
+| 输入形式 | 提取结果 |
+| --- | --- |
+| `LISTAGG(expr, '分隔符')` | `GROUP_CONCAT(expr SEPARATOR '分隔符')` |
+| `TO_CHAR(expr, 'YYYYMMDD')` | `DATE_FORMAT(expr, '%Y%m%d')` |
+| `TO_CHAR(expr, 'yyyy-mm-dd')` / `TO_CHAR(expr, 'YYYY-MM-DD')` | `DATE_FORMAT(expr, '%Y-%m-%d')` |
+| `FETCH FIRST 1 ROWS ONLY` | `LIMIT 1` |
+| `ORDER BY expr DESC NULLS LAST` | `ORDER BY IF(expr IS NULL, 1, 0) ASC, expr DESC` |
+| `CONVERT(DATE, expr)` | `DATE(expr)` |
+| `TO_NUMBER(expr)` | `CAST(expr AS UNSIGNED INT)` |
+
+模板、顶层 SQL 和全部条件变体同步转换，参数身份随改写保持对应；`dialectAdaptation` 独立记录实际命中的方言规则与原模板指纹，`tableNameAdaptation` 仍只记录表名映射。函数名不区分大小写，日期格式只在对应函数参数内处理，不对字符串、注释或 XML 属性全局替换。不自动增加未启用的 `ADD_DAYS` 转换，也没有 `JSON_SERIALIZE` 替代规则。适配只覆盖明确实现的规则，不代表已执行完整业务插件链，数据库语法与结果仍需后续验证。
 
 ## 输出怎么读
 

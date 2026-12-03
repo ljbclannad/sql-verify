@@ -16,14 +16,15 @@ import java.util.Set;
 
 /** 读取最小查询清单；先校验整体结构，再隔离单条查询的输入错误。 */
 public final class QueryManifestReader {
-    private static final Set<String> QUERY_KEYS = Set.of("id", "sql", "parameters");
+    private static final Set<String> QUERY_KEYS = Set.of("id", "sql", "parameters", "parameterFallback");
+    private static final Set<String> GENERATION_ISSUE_KEYS = Set.of("id", "sql", "message");
     private static final Set<String> PARAMETER_KEYS = Set.of("jdbcType", "value");
     private static final Set<JDBCType> SUPPORTED_TYPES = Set.of(JDBCType.VARCHAR, JDBCType.INTEGER,
             JDBCType.BIGINT, JDBCType.DECIMAL, JDBCType.BOOLEAN, JDBCType.DATE, JDBCType.TIME, JDBCType.TIMESTAMP);
 
     public QueryManifest read(Path path) {
         Map<String, Object> root = JsonFiles.readObject(path);
-        JsonFiles.requireKeys(root, Set.of("queries"), "查询清单");
+        JsonFiles.requireKeys(root, Set.of("queries", "generationIssues"), "查询清单");
         if (!(root.get("queries") instanceof List<?> entries)) {
             throw new IllegalArgumentException("queries 必须是数组");
         }
@@ -54,13 +55,39 @@ public final class QueryManifestReader {
             String id = (String) query.get("id");
             try {
                 String sql = JsonFiles.string(query.get("sql"), "sql");
-                queries.add(new QueryCase(id, sql, readParameters(query)));
+                queries.add(new QueryCase(id, sql, readParameters(query), query.containsKey("parameterFallback")
+                        ? ParameterFallback.read(query.get("parameterFallback")) : null));
             } catch (IllegalArgumentException e) {
                 String sql = query.get("sql") instanceof String text ? text : null;
                 issues.add(new QueryIssue(id, sql, e.getMessage()));
             }
         }
-        return new QueryManifest(queries, issues, entries.size());
+        // 生成失败的定义属于未执行证据，不能作为残缺参数查询送入数据库，也不能从整轮计数消失。
+        List<QueryIssue> generationIssues = readGenerationIssues(root, ids);
+        issues.addAll(generationIssues);
+        return new QueryManifest(queries, issues, entries.size() + generationIssues.size());
+    }
+
+    /** 接收生成器明确交付的缺口；结构错误终止读取，合法缺口保留原 SQL 和具体原因。 */
+    private List<QueryIssue> readGenerationIssues(Map<String, Object> root, Set<String> ids) {
+        if (!root.containsKey("generationIssues")) return List.of();
+        if (!(root.get("generationIssues") instanceof List<?> entries)) {
+            throw new IllegalArgumentException("generationIssues 必须是数组");
+        }
+        List<QueryIssue> issues = new ArrayList<>();
+        for (Object entry : entries) {
+            Map<String, Object> issue = JsonFiles.object(entry, "查询生成缺口");
+            JsonFiles.requireKeys(issue, GENERATION_ISSUE_KEYS, "查询生成缺口");
+            String id = JsonFiles.string(issue.get("id"), "生成缺口 id");
+            if (!ids.add(id)) throw new IllegalArgumentException("查询清单包含重复 id");
+            Object sql = issue.get("sql");
+            if (sql != null && !(sql instanceof String)) {
+                throw new IllegalArgumentException("生成缺口 sql 必须是字符串或 null");
+            }
+            String message = JsonFiles.string(issue.get("message"), "生成缺口 message");
+            issues.add(new QueryIssue(id, (String) sql, "查询未生成：" + message));
+        }
+        return issues;
     }
 
     /** 查询和 DML 复用相同有序参数解码，错误不回显原值。 */

@@ -1,5 +1,6 @@
 package com.kairui.tools.sqlgenerate.generation;
 
+import com.kairui.tools.sqlgenerate.InputFixture;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 
@@ -22,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 验证器仅通过独立进程使用；不加入生成器的编译或运行依赖。 */
 class VerifierCompatibilityTest {
+    private final InputFixture inputFixture = new InputFixture();
     @TempDir Path temporary;
 
     @Test void generatedQueriesAndThreeDmlTypesPassExistingVerifierAndRestoreBothH2Databases() throws Exception {
@@ -35,24 +37,29 @@ class VerifierCompatibilityTest {
                 definition("example.delete", "DELETE FROM sample_order WHERE id = #{id}", "DELETE FROM sample_order WHERE id = ?"));
         Files.writeString(input.resolve("sql.json"), JSON.toJSONString(definitions));
         JSONObject config = new JSONObject(); config.put("input", input.toString()); config.put("output", temporary.resolve("generated").toString());
-        config.put("datasource", datasource(source, password)); config.put("allowedTables", List.of("sample_order"));
-        config.put("statements", Map.of("example.insert", Map.of("scenarios", List.of(
+        config.put("datasource", datasource(source, password));
+        inputFixture.generation(Map.of("example.insert", Map.of("scenarios", List.of(
                 Map.of("values", Map.of("id", Map.of("jdbcType", "BIGINT", "value", "101"), "name", Map.of("jdbcType", "VARCHAR", "value", "新增1"))),
                 Map.of("values", Map.of("id", Map.of("jdbcType", "BIGINT", "value", "102"), "name", Map.of("jdbcType", "VARCHAR", "value", "新增2"))),
                 Map.of("values", Map.of("id", Map.of("jdbcType", "BIGINT", "value", "103"), "name", Map.of("jdbcType", "VARCHAR", "value", "新增3"))))),
                 "example.update", Map.of("writeValues", Map.of("name", Map.of("jdbcType", "VARCHAR", "value", "已修改")))));
         Path generatorConfig = temporary.resolve("generate.json"); Files.writeString(generatorConfig, JSON.toJSONString(config));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(generatorConfig));
-        assertEquals(0, generated.exitCode()); assertEquals(3, generated.queries()); assertEquals(9, generated.dmlCases());
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorConfig)));
+        assertEquals(0, generated.exitCode()); assertEquals(1, generated.queries()); assertEquals(5, generated.dmlCases());
         Map<String, Object> common = new LinkedHashMap<>();
-        common.put("rows", 30);
+
         common.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
-        JSONObject queries = new JSONObject(common); queries.put("queries", generated.directory().resolve("queries.json").toString());
+        JSONObject queries = new JSONObject(common); queries.put("queries", generated.directory().resolve("querys.json").toString());
         queries.put("output", temporary.resolve("query-report").toString());
-        verify(queries, "queries.json");
-        JSONObject dml = new JSONObject(common); dml.put("dmlCases", generated.directory().resolve("dml-cases.json").toString());
-        dml.put("output", temporary.resolve("dml-report").toString()); dml.put("allowedTables", List.of("sample_order"));
-        verify(dml, "dml.json");
+        verify(queries, "querys.json");
+        JSONObject dml = new JSONObject(common); dml.put("dmlCases", generated.directory().resolve("dml-case.json").toString());
+        dml.put("output", temporary.resolve("dml-report").toString());
+        JSONObject dmlReport = verify(dml, "dml.json", 2);
+        assertEquals(4, dmlReport.getJSONObject("summary").getIntValue("passed"));
+        assertEquals(4, dmlReport.getJSONObject("summary").getIntValue("reportedCases"));
+        assertEquals(4, dmlReport.getJSONArray("cases").size());
+        assertTrue(dmlReport.getJSONArray("cases").stream().map(item -> (JSONObject) item)
+                .noneMatch(item -> item.getString("sql").startsWith("DELETE")));
         for (String url : List.of(source, target)) {
             try (var connection = DriverManager.getConnection(url, "sa", "local-fixture-only");
                  var result = connection.createStatement().executeQuery("SELECT id, name FROM sample_order ORDER BY id")) {
@@ -84,17 +91,17 @@ class VerifierCompatibilityTest {
         JsonSupport.write(input.resolve("sql.json"), List.of(Map.of("id", "inventory.InventoryMapper.search", "sourceType", "XML", "parameterMode", "SAMPLE", "template", template)));
         Path generatorConfig = temporary.resolve("auto-generator.json");
         JsonSupport.write(generatorConfig, Map.of("input", input.toString(), "output", temporary.resolve("auto-generated").toString(),
-                "datasource", datasource(source,password), "allowedTables", List.of("stock","warehouse"), "maxCandidateAttempts",128));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(generatorConfig));
+                "datasource", datasource(source,password)));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorConfig)));
         assertTrue(generated.queries() > 1); assertEquals(0, generated.dmlCases());
-        JSONObject verification = new JSONObject(); verification.put("queries", generated.directory().resolve("queries.json").toString());
+        JSONObject verification = new JSONObject(); verification.put("queries", generated.directory().resolve("querys.json").toString());
         verification.put("output",temporary.resolve("auto-report").toString());
-        verification.put("rows",30);
+
         verification.put("datasources",Map.of("source",datasource(source,password),"target",datasource(target,password)));
         verify(verification,"auto-verifier.json");
     }
 
-    /** 批量查询在两侧固定夹具核对聚合和非空页面；源侧已确认空页保留跳过证据，不传给验证器。 */
+    /** 批量查询在两侧固定夹具核对聚合及全部页面；源侧已确认空页同样进入验证器。 */
     @Test void queryBatchAggregatesAndPagesPassExistingVerifierWithExplicitFixtureDeclarations() throws Exception {
         String source = createDatabase("batch-source"), target = createDatabase("batch-target");
         for (String url : List.of(source, target)) {
@@ -112,24 +119,22 @@ class VerifierCompatibilityTest {
                         "<select>SELECT company,SUM(amount) AS total FROM billing GROUP BY company HAVING SUM(amount)&gt;#{minimum}</select>")));
         Path configFile = temporary.resolve("batch-generator.json");
         JsonSupport.write(configFile, Map.of("input", input.toString(), "output", temporary.resolve("batch-generated").toString(),
-                "datasource", datasource(source, password), "allowedTables", List.of("billing"), "pageSampleSize", 3));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(configFile)); assertEquals(0, generated.exitCode());
-        JSONObject coverage = JsonSupport.object(JsonSupport.read(generated.directory().resolve("coverage.json")), "覆盖");
+                "datasource", datasource(source, password)));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(configFile))); assertEquals(0, generated.exitCode());
+        JSONObject coverage = JsonSupport.object(JSONObject.parseObject(new JSONObject(generated.evidence()).toJSONString()), "覆盖");
         List<String> pages = new ArrayList<>(), empty = new ArrayList<>();
         for (Object value : coverage.getJSONArray("entries")) {
             JSONObject entry = JsonSupport.object(value, "用例"); JSONObject origin = entry.getJSONArray("sources").getJSONObject(0);
             if (origin.getString("id").endsWith(".pages")) pages.add(entry.getString("id"));
             if (origin.getJSONObject("sourceObservation").getString("status").equals("EMPTY")) empty.add(entry.getString("id"));
         }
-        assertEquals(3, pages.size()); assertTrue(empty.isEmpty());
-        assertFalse(coverage.getJSONArray("skippedQueries").isEmpty());
-        assertTrue(coverage.getJSONArray("skippedQueries").stream().allMatch(value ->
-                ((JSONObject) value).getString("disposition").equals("NO_EXECUTION_REQUIRED")));
-        JSONObject verification = new JSONObject(); verification.put("queries", generated.directory().resolve("queries.json").toString());
+        assertEquals(4, pages.size()); assertFalse(empty.isEmpty());
+        assertTrue(coverage.getJSONArray("skippedQueries").isEmpty());
+        JSONObject verification = new JSONObject(); verification.put("queries", generated.directory().resolve("querys.json").toString());
         verification.put("output", temporary.resolve("batch-report").toString());
-        verification.put("rows", 30);
+
         verification.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
-        verification.put("comparison", Map.of("orderedQueryIds", pages, "stableRangeQueryIds", pages, "expectedEmptyQueryIds", empty));
+
         verify(verification, "batch-verifier.json");
     }
 
@@ -145,15 +150,17 @@ class VerifierCompatibilityTest {
         Path password = temporary.resolve("dml-auto-password.txt"); Files.writeString(password, "local-fixture-only");
         Path generatorFile = temporary.resolve("dml-auto-generator.json");
         JsonSupport.write(generatorFile, Map.of("input", Path.of("examples/dml-sampling/export").toAbsolutePath().toString(),
-                "output", temporary.resolve("dml-auto-generated").toString(), "datasource", datasource(source, password),
-                "allowedTables", List.of("stock"), "sampleRows", 3));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(generatorFile));
-        assertEquals(0, generated.exitCode()); assertEquals(12, generated.dmlCases()); assertEquals(0, generated.queries());
-        JSONObject config = new JSONObject(); config.put("dmlCases", generated.directory().resolve("dml-cases.json").toString());
+                "output", temporary.resolve("dml-auto-generated").toString(), "datasource", datasource(source, password)));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorFile)));
+        assertEquals(0, generated.exitCode()); assertEquals(4, generated.dmlCases()); assertEquals(0, generated.queries());
+        JSONObject config = new JSONObject(); config.put("dmlCases", generated.directory().resolve("dml-case.json").toString());
         config.put("output", temporary.resolve("dml-auto-report").toString());
-        config.put("rows", 30); config.put("concurrency", 1); config.put("allowedTables", List.of("stock"));
+
         config.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
-        verify(config, "dml-auto-verification.json");
+        JSONObject report = verify(config, "dml-auto-verification.json", 2);
+        assertEquals(3, report.getJSONObject("summary").getIntValue("passed"));
+        assertEquals(3, report.getJSONObject("summary").getIntValue("reportedCases"));
+        assertEquals(3, report.getJSONArray("cases").size());
         for (String url : List.of(source, target)) {
             try (var connection = DriverManager.getConnection(url, "sa", "local-fixture-only");
                  var rows = connection.createStatement().executeQuery("SELECT code,quantity FROM stock ORDER BY code")) {
@@ -181,12 +188,12 @@ class VerifierCompatibilityTest {
         JsonSupport.write(input.resolve("sql.json"), List.of(Map.of("id", "article.incNum", "sourceType", "XML", "template", template)));
         Path configFile = temporary.resolve("article-generator.json");
         JsonSupport.write(configFile, Map.of("input", input.toString(), "output", temporary.resolve("article-generation").toString(),
-                "datasource", datasource(source, password), "allowedTables", List.of("article"), "maxXmlScenariosPerStatement", 20));
-        var generated = new ManifestGeneration().run(GeneratorConfig.read(configFile));
-        assertEquals(0, generated.exitCode()); assertEquals(6, generated.dmlCases());
-        JSONObject config = new JSONObject(); config.put("dmlCases", generated.directory().resolve("dml-cases.json").toString());
-        config.put("output", temporary.resolve("article-report").toString()); config.put("rows", 30); config.put("concurrency", 1);
-        config.put("allowedTables", List.of("article")); config.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
+                "datasource", datasource(source, password)));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(configFile)));
+        assertEquals(0, generated.exitCode()); assertEquals(2, generated.dmlCases());
+        JSONObject config = new JSONObject(); config.put("dmlCases", generated.directory().resolve("dml-case.json").toString());
+        config.put("output", temporary.resolve("article-report").toString());
+         config.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
         verify(config, "article-verification.json");
         for (String url : List.of(source, target)) {
             try (var connection = DriverManager.getConnection(url, "sa", "local-fixture-only");
@@ -198,7 +205,90 @@ class VerifierCompatibilityTest {
         }
     }
 
+    /** 验证失败、零行和兜底查询进入报告，生成缺口只保留在清单中且仍影响退出码。 */
+    @Test void reportsExecutedQueriesAndKeepsGenerationGapsInManifest() throws Exception {
+        String source = createDatabase("compatibility-source"), target = createDatabase("compatibility-target");
+        Path password = temporary.resolve("compatibility-password.txt");
+        Files.writeString(password, "local-fixture-only");
+        Path input = Files.createDirectory(temporary.resolve("compatibility-input"));
+        JsonSupport.write(input.resolve("sql.json"), List.of(
+                definition("compatibility.error", "SELECT CAST(name AS INTEGER) FROM sample_order WHERE id = ?",
+                        "SELECT CAST(name AS INTEGER) FROM sample_order WHERE id = ?"),
+                definition("compatibility.empty", "SELECT id FROM sample_order WHERE id = 999",
+                        "SELECT id FROM sample_order WHERE id = 999"),
+                definition("compatibility.unbound", "SELECT id FROM missing_sample WHERE id = ?",
+                        "SELECT id FROM missing_sample WHERE id = ?"),
+                definition("compatibility.nonpredicate", "SELECT ? FROM sample_order", "SELECT ? FROM sample_order")));
+        Path generatorFile = temporary.resolve("compatibility-generator.json");
+        inputFixture.generation(Map.of("compatibility.error", Map.of("scenarios", List.of(Map.of("parameters",
+                List.of(Map.of("jdbcType", "BIGINT", "value", "1")))))));
+        JsonSupport.write(generatorFile, Map.of("input", input.toString(),
+                "output", temporary.resolve("compatibility-generated").toString(), "datasource", datasource(source, password)));
+        var generated = new ManifestGeneration().run(inputFixture.apply(GeneratorConfig.read(generatorFile)));
+        assertEquals(2, generated.exitCode());
+        assertEquals(3, generated.queries());
+        JSONObject manifest = JsonSupport.object(JsonSupport.read(generated.directory().resolve("querys.json")), "查询清单");
+        assertEquals(1, manifest.getJSONArray("generationIssues").size());
+        JSONObject gap = manifest.getJSONArray("generationIssues").getJSONObject(0);
+        assertTrue(gap.getString("id").startsWith("compatibility.nonpredicate.generation-gap."));
+        assertTrue(gap.getString("sql").contains("SELECT ?"));
+        // 该表只存在于目标库，兜底查询会在目标库实际执行，报告中保留源侧准备失败。
+        try (var connection = DriverManager.getConnection(target, "sa", "local-fixture-only");
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE missing_sample(id BIGINT PRIMARY KEY)");
+        }
+        JSONObject verification = new JSONObject();
+        verification.put("queries", generated.directory().resolve("querys.json").toString());
+        verification.put("output", temporary.resolve("compatibility-report").toString());
+        verification.put("datasources", Map.of("source", datasource(source, password), "target", datasource(target, password)));
+        JSONObject report = verify(verification, "compatibility-verifier.json", 2);
+        assertEquals("EXECUTED_ONLY", report.getString("reportScope"));
+        assertEquals(3, report.getJSONArray("queries").size());
+        assertEquals(3, report.getJSONObject("summary").getIntValue("reportedQueries"));
+        assertEquals(3, report.getJSONObject("summary").getIntValue("failedSides"));
+        int failures = 0, empty = 0, fallback = 0;
+        for (Object raw : report.getJSONArray("queries")) {
+            JSONObject entry = JsonSupport.object(raw, "验证条目");
+            assertFalse(entry.containsKey("error"));
+            if (entry.containsKey("parameterFallback")) {
+                fallback++;
+                assertTrue(entry.getString("sql").contains("missing_sample"));
+                assertTrue(entry.getString("sql").contains("1 = 0"));
+                assertEquals("PREDICATE_FALSE", entry.getJSONObject("parameterFallback").getString("mode"));
+                assertEquals("INCONCLUSIVE", entry.getJSONObject("comparison").getString("status"));
+                assertEquals("FAILED", entry.getJSONObject("source").getString("status"));
+                assertEquals("PREPARE", entry.getJSONObject("source").getJSONObject("error").getString("stage"));
+                assertEquals("SUCCESS", entry.getJSONObject("target").getString("status"));
+            } else if (entry.getString("sql").contains("CAST")) {
+                failures++;
+                for (String side : List.of("source", "target")) {
+                    assertEquals("FAILED", entry.getJSONObject(side).getString("status"));
+                    assertEquals("EXECUTE", entry.getJSONObject(side).getJSONObject("error").getString("stage"));
+                }
+            } else {
+                empty++;
+                assertTrue(entry.getString("sql").contains("999"));
+                for (String side : List.of("source", "target")) {
+                    assertEquals("SUCCESS", entry.getJSONObject(side).getString("status"));
+                    assertEquals(0, entry.getJSONObject(side).getIntValue("readRows"));
+                }
+            }
+        }
+        assertEquals(1, failures);
+        assertEquals(1, empty);
+        assertEquals(1, fallback);
+        try (var files = Files.walk(Path.of(verification.getString("output")))) {
+            Path csv = files.filter(p -> p.getFileName().toString().equals("verification.csv")).findFirst().orElseThrow();
+            assertFalse(Files.readString(csv).contains("generation-gap"));
+            assertTrue(Files.readString(csv).contains("PREDICATE_FALSE"));
+        }
+    }
+
     private void verify(JSONObject config, String filename) throws Exception {
+        verify(config, filename, 0);
+    }
+
+    private JSONObject verify(JSONObject config, String filename, int expectedExitCode) throws Exception {
         Path path = temporary.resolve(filename); Files.writeString(path, JSON.toJSONString(config));
         Path libs = Path.of(System.getProperty("sqlVerifierLib"));
         String h2 = Path.of(org.h2.Driver.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
@@ -208,14 +298,18 @@ class VerifierCompatibilityTest {
         try {
             assertTrue(process.waitFor(30, TimeUnit.SECONDS), "验证器进程超时");
             String output = new String(process.getInputStream().readAllBytes());
-            if (process.exitValue() != 0) {
+            if (process.exitValue() != expectedExitCode) {
                 try (var files = Files.walk(Path.of(config.getString("output")))) {
                     Path report = files.filter(p -> p.getFileName().toString().equals("verification.json")).findFirst().orElseThrow();
                     String json = Files.readString(report);
                     output += "\n" + json.substring(0, Math.min(8500, json.length()));
                 }
             }
-            assertEquals(0, process.exitValue(), output);
+            assertEquals(expectedExitCode, process.exitValue(), output);
+            try (var files = Files.walk(Path.of(config.getString("output")))) {
+                Path report = files.filter(p -> p.getFileName().toString().equals("verification.json")).findFirst().orElseThrow();
+                return JsonSupport.object(JsonSupport.read(report), "验证报告");
+            }
         } finally { if (process.isAlive()) process.destroy(); }
     }
     private String createDatabase(String name) throws Exception {

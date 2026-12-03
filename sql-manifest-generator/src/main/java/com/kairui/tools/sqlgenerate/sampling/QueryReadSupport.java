@@ -47,7 +47,6 @@ final class QueryReadSupport {
     }
 
     private static void check(Select select, int depth) {
-        if (depth > 32) throw new IllegalArgumentException("最终查询读取作用域超过 32 层");
         if (select.getWithItemsList() != null && !select.getWithItemsList().isEmpty()) throw new IllegalArgumentException("最终查询读取尚不支持 CTE 上下文");
         if (select instanceof ParenthesedSelect nested) { check(nested.getSelect(), depth + 1); return; }
         if (select instanceof SetOperationList union) { for (Select part : union.getSelects()) check(part, depth + 1); return; }

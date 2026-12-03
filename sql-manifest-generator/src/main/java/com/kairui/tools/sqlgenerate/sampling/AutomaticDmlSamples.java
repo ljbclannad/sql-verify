@@ -3,7 +3,7 @@ package com.kairui.tools.sqlgenerate.sampling;
 import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.parameter.ParameterCodec;
 import com.kairui.tools.sqlgenerate.sql.SqlShape;
-import com.kairui.tools.sqlgenerate.support.GenerationLimit;
+import com.kairui.tools.sqlgenerate.support.SamplingIssue;
 import com.kairui.tools.sqlgenerate.template.TemplateEngine;
 
 import com.alibaba.fastjson2.JSONObject;
@@ -22,9 +22,9 @@ import java.util.Set;
 
 /** 原 DML 模板的单源只读采样；只构造独立正向输入，不执行写入，不编排 selectKey 或改写 SQL。 */
 public final class AutomaticDmlSamples {
-    public record Result(List<JSONObject> scenarios, Map<String, Object> evidence, List<String> gaps, List<GenerationLimit> limits) { }
+    public record Result(List<JSONObject> scenarios, Map<String, Object> evidence, List<String> gaps, List<SamplingIssue> issues) { }
 
-    /** 准备结构种子、逐行只读检查写入候选，再汇总场景与预算；不执行生成的 DML。 */
+    /** 准备结构种子、为每个结构寻找可验证的代表写入候选，再汇总场景与原因；不执行生成的 DML。 */
     public static Result generate(TemplateEngine.Plan plan, GeneratorConfig.Profile profile, GeneratorConfig config, JdbcSamples samples) throws Exception {
         SamplingRun run = new SamplingRun(plan, profile, config, samples);
         run.prepareSeeds();
@@ -32,26 +32,27 @@ public final class AutomaticDmlSamples {
         return run.result();
     }
 
-    /** 单次写入采样状态；尝试次数、冲突次数和耗尽标记在所有种子与样本行之间共享。 */
+    /** 单次写入采样状态；尝试次数和冲突次数在所有种子之间累计。 */
     private static final class SamplingRun {
         private final TemplateEngine.Plan plan;
+        private final TemplateEngine.Binder binder;
         private final GeneratorConfig.Profile profile;
         private final GeneratorConfig config;
         private final JdbcSamples samples;
         private final boolean fixed;
         private final List<String> gaps = new ArrayList<>();
-        private final List<GenerationLimit> limits = new ArrayList<>();
+        private final List<SamplingIssue> issues = new ArrayList<>();
         private final List<JSONObject> scenes = new ArrayList<>();
         private final Set<String> seen = new LinkedHashSet<>();
         private List<QuerySeeds.Seed> seeds;
         private Map<String, Object> seedCoverage;
         private int attempts;
         private int collisions;
-        private boolean exhausted;
 
         private SamplingRun(TemplateEngine.Plan plan, GeneratorConfig.Profile profile,
                             GeneratorConfig config, JdbcSamples samples) {
             this.plan = plan;
+            this.binder = new TemplateEngine.Binder(plan);
             this.profile = profile;
             this.config = config;
             this.samples = samples;
@@ -70,50 +71,57 @@ public final class AutomaticDmlSamples {
                 plan.controls().stream().filter(control -> control.kind().equals("FOREACH")
                         && control.path().matches("/script/foreach\\[\\d+\\]"))
                         .forEach(control -> requiredCollections.add(TemplateEngine.rootPath(control.expression())));
-                var exploration = QuerySeeds.explore(plan, AutomaticQuerySamples.prototype(plan, profile), config.maxAttempts(), requiredCollections);
+                var exploration = QuerySeeds.explore(plan, AutomaticQuerySamples.prototype(plan, profile), requiredCollections);
                 seeds = exploration.seeds(); seedCoverage = exploration.evidence(); gaps.addAll(exploration.gaps());
             }
         }
 
-        /** 按种子捕获异常，预算耗尽后停止后续种子；保留已有有效场景。 */
+        /** 按种子捕获异常并继续后续种子；保留已有有效场景。 */
         private void sampleSeeds() {
             for (var seed : seeds) {
                 try {
                     sampleSeed(seed);
-                } catch (GenerationLimit limit) {
-                    limits.add(limit);
                 } catch (SQLTimeoutException timeout) {
-                    limits.add(new GenerationLimit("QUERY_TIMEOUT_LIMIT", "只读查询达到 queryTimeoutSeconds 超时预算"));
+                    issues.add(new SamplingIssue("QUERY_TIMEOUT_LIMIT", "只读数据库操作超时"));
                 } catch (Exception error) {
-                    if (gaps.size() < 16) gaps.add(error instanceof SQLException sql ? "只读写入采样失败；SQLState=" + sql.getSQLState()
+                    gaps.add(error instanceof SQLException sql ? "只读写入采样失败；SQLState=" + sql.getSQLState()
                             : error instanceof IllegalArgumentException ? error.getMessage() : "写入采样或字段绑定失败（" + error.getClass().getSimpleName() + "）");
                 }
-                if (exhausted) break;
             }
         }
 
-        /** 检查写入表的支持范围并读取样本，逐行尝试生成独立写入场景。 */
+        /** 每个结构找到可验证的代表行即完成；不适用行继续寻找，不枚举全部业务记录。 */
         private void sampleSeed(QuerySeeds.Seed seed) throws Exception {
             SqlShape.Shape shape = SqlShape.analyze(seed.bound().sql());
             if (shape.operation().equals("SELECT")) throw new IllegalArgumentException("写入采样不接受查询结构");
             JdbcSamples.Table table = samples.table(shape.table());
             if (!samples.dmlEligible(table)) throw new IllegalArgumentException("DML 表的生成列、CHECK、外键、副作用或事务资料不满足保守生成范围");
+            DmlGenerator.validateStructure(shape, table);
             List<Map<String, QueryParameter>> rows = samples.rows(table, shape.filters());
             if (rows.isEmpty()) throw new IllegalArgumentException("EMPTY_SAMPLE：DML 没有稳定字段样本，不自动造记录");
+            Map<String, List<QueryParameter>> updateValues = distinctUpdateValues(shape, table, rows, profile);
+            Exception failure = null;
             for (int rowIndex = 0; rowIndex < rows.size(); rowIndex++) {
-                sampleRow(seed, shape, table, rows, rowIndex);
-                if (exhausted) break;
+                try {
+                    sampleRow(seed, shape, table, rows, rowIndex, updateValues);
+                    return;
+                } catch (SQLException error) {
+                    throw error;
+                } catch (Exception error) {
+                    failure = error;
+                }
             }
+            if (failure != null) throw failure;
         }
 
-        /** 每次尝试先消耗预算；仅无显式写入值的 INSERT 键冲突允许继续重试，其他错误交给种子级处理。 */
+        /** 逐次尝试并记录实际次数；仅无显式写入值的 INSERT 键冲突允许继续重试，其他错误交给种子级处理。 */
         private void sampleRow(QuerySeeds.Seed seed, SqlShape.Shape shape, JdbcSamples.Table table,
-                               List<Map<String, QueryParameter>> rows, int rowIndex) throws Exception {
+                               List<Map<String, QueryParameter>> rows, int rowIndex,
+                               Map<String, List<QueryParameter>> updateValues) throws Exception {
             while (true) {
-                if (attempts >= config.maxAttempts()) { exhausted = true; return; }
                 attempts++;
-                Map<String, Object> values = values(seed, shape, table, rows, rowIndex, attempts, profile);
-                TemplateEngine.Bound actual = fixed ? fixed(seed.bound(), values) : TemplateEngine.bind(plan, values);
+                Map<String, Object> values = values(seed, shape, table, rows, rowIndex, attempts, profile, updateValues);
+                TemplateEngine.Bound actual = fixed ? fixed(seed.bound(), values) : binder.bind(values);
                 SqlShape.Shape actualShape = SqlShape.analyze(actual.sql());
                 if (!shape.fingerprint().equals(actualShape.fingerprint())) throw new IllegalArgumentException("真实写入值使模板结构改变，需可确认的条件场景");
                 int expected = actualShape.inConditions().isEmpty() ? 1 : (int) actualShape.inConditions().values().iterator().next().stream()
@@ -152,18 +160,37 @@ public final class AutomaticDmlSamples {
             }
         }
 
-        /** 汇总整轮尝试与冲突次数；预算耗尽记录正常截断，不当成写入成功。 */
+        /** 汇总整轮尝试与冲突次数；所有失败均记录原因，不当成写入成功。 */
         private Result result() {
-            if (exhausted) limits.add(new GenerationLimit("DML_CANDIDATE_LIMIT", "写入候选检查预算已用完，剩余样本未检查"));
             return new Result(List.copyOf(scenes), Map.of("seedCoverage", seedCoverage, "candidateAttempts", attempts,
-                    "collisionRetries", collisions, "scenarios", scenes.size(), "strategy", "原模板路径与字段位置反推；真实行与只读键检查；每例独立断言"), gaps.stream().distinct().toList(), List.copyOf(limits));
+                    "collisionRetries", collisions, "scenarios", scenes.size(), "strategy", "原模板路径与字段位置反推；真实行与只读键检查；每例独立断言"), gaps.stream().distinct().toList(), List.copyOf(issues));
         }
 
     }
 
+    /** 每个自动更新列只寻找一对不同真实值；恒定列直接报告缺口，避免每行重新扫描整表。 */
+    private static Map<String, List<QueryParameter>> distinctUpdateValues(SqlShape.Shape shape, JdbcSamples.Table table,
+                                                                          List<Map<String, QueryParameter>> rows,
+                                                                          GeneratorConfig.Profile profile) {
+        if (!shape.operation().equals("UPDATE")) return Map.of();
+        Set<String> explicit = new LinkedHashSet<>();
+        profile.writeValues().keySet().forEach(name -> explicit.add(DmlGenerator.column(table, name)));
+        Map<String, List<QueryParameter>> result = new LinkedHashMap<>();
+        for (String name : shape.writes().keySet()) {
+            String column = DmlGenerator.column(table, name);
+            if (explicit.contains(column)) continue;
+            QueryParameter first = rows.get(0).get(column);
+            QueryParameter different = rows.stream().map(row -> row.get(column)).filter(value -> !value.equals(first)).findFirst().orElse(null);
+            if (different == null) throw new IllegalArgumentException("UPDATE 写入列没有可确定的不同真实值，请提供 writeValues：" + column);
+            result.put(column, List.of(first, different));
+        }
+        return result;
+    }
+
     /** 参数位置由最终严格 SQL 解析结果提供；共享路径要求值一致，不能用后一次赋值覆盖前一次。 */
     private static Map<String, Object> values(QuerySeeds.Seed seed, SqlShape.Shape shape, JdbcSamples.Table table,
-                                              List<Map<String, QueryParameter>> rows, int rowIndex, int ordinal, GeneratorConfig.Profile profile) {
+                                              List<Map<String, QueryParameter>> rows, int rowIndex, int ordinal, GeneratorConfig.Profile profile,
+                                              Map<String, List<QueryParameter>> updateValues) {
         Map<String, QueryParameter> row = rows.get(rowIndex), writes = new LinkedHashMap<>();
         Map<String, Object> overrides = ParameterCodec.values(profile.writeValues());
         for (var entry : shape.writes().entrySet()) {
@@ -172,12 +199,7 @@ public final class AutomaticDmlSamples {
             for (var override : overrides.entrySet()) if (DmlGenerator.column(table, override.getKey()).equals(column)) explicit = (QueryParameter) override.getValue();
             QueryParameter value = explicit != null ? explicit : row.get(column);
             if (explicit == null && shape.operation().equals("UPDATE")) {
-                value = null;
-                for (int offset = 1; offset < rows.size(); offset++) {
-                    QueryParameter other = rows.get((rowIndex + offset) % rows.size()).get(column);
-                    if (!other.equals(row.get(column))) { value = other; break; }
-                }
-                if (value == null) throw new IllegalArgumentException("UPDATE 写入列没有可确定的不同真实值，请提供 writeValues：" + column);
+                value = updateValues.get(column).stream().filter(other -> !other.equals(row.get(column))).findFirst().orElseThrow();
             }
             writes.put(column, value);
         }

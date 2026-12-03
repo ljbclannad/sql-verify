@@ -25,6 +25,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.UUID;
@@ -44,25 +45,56 @@ public class DmlVerificationRunTest {
             JSONObject report = report(result);
             assertEquals(2, result.exitCode(), report.toString());
             assertEquals(2, result.passed());
-            assertEquals(1, report.getJSONObject("summary").getIntValue("notExecuted"));
-            JSONObject skipped = report.getJSONArray("cases").getJSONObject(0);
-            assertEquals("order.delete", skipped.getString("id"));
-            assertEquals("NOT_EXECUTED", skipped.getString("verification"));
-            assertTrue(skipped.getJSONObject("error").getString("message").contains("已禁用 DELETE"));
+            assertEquals(2, report.getJSONObject("summary").getIntValue("reportedCases"));
+            assertFalse(report.getJSONObject("summary").containsKey("notExecuted"));
+            assertFalse(report.getJSONArray("cases").stream()
+                    .anyMatch(item -> ((JSONObject) item).getString("id").equals("order.delete")));
             assertEquals("COMPLETED", report.getString("runStatus"));
             assertTrue(report.getBooleanValue("comparisonImplemented"));
             assertFalse(report.containsKey("queries"));
-            for (int index = 1; index < 3; index++) for (String side : List.of("source", "target")) {
+            for (int index = 0; index < 2; index++) for (String side : List.of("source", "target")) {
                 JSONObject evidence = report.getJSONArray("cases").getJSONObject(index).getJSONObject(side);
                 assertEquals("SUCCESS", evidence.getString("rollback"));
                 assertEquals("PASS", evidence.getString("restoration"));
                 assertEquals("PASS", evidence.getString("cleanup"));
             }
-            assertEquals(3, Files.readAllLines(result.report().resolveSibling("cases.jsonl")).size());
+            assertEquals(2, report.getJSONArray("cases").size());
+            assertFalse(Files.exists(result.report().resolveSibling(".cases.jsonl.tmp")));
             assertOriginal(fixture);
             String json = Files.readString(result.report());
             assertFalse(json.contains("source-secret"));
             assertFalse(json.contains("target-secret"));
+        }
+    }
+
+    @Test void threeFieldConfigurationDerivesSafeScopeAndRollsBackBothDatabases() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Path input = directory.resolve("dml-case.json");
+            Files.copy(Path.of("../examples/verifier/dml-cases.design.json"), input);
+            Path settings = directory.resolve("dml-verification.json");
+            VerificationConfig existing = fixture.config(1024);
+            Map<String, Object> source = Map.of("driverClassName", "org.h2.Driver", "jdbcUrl", existing.source().jdbcUrl(),
+                    "username", "sa", "passwordEnv", "SOURCE_SECRET");
+            Map<String, Object> target = Map.of("driverClassName", "org.h2.Driver", "jdbcUrl", existing.target().jdbcUrl(),
+                    "username", "sa", "passwordEnv", "TARGET_SECRET");
+            Files.writeString(settings, JSON.toJSONString(Map.of("dmlCases", input.getFileName().toString(),
+                    "output", "three-field-dml", "datasources", Map.of("source", source, "target", target))));
+            VerificationConfig config = VerificationConfig.read(settings,
+                    Map.of("SOURCE_SECRET", "source-secret", "TARGET_SECRET", "target-secret"));
+            var result = new DmlVerificationRun().run(config, new DmlManifestReader().read(config.dmlCases()));
+            assertEquals(3, result.caseCount());
+            assertEquals(2, result.passed(), report(result).toJSONString());
+            assertEquals(2, result.exitCode(), "DELETE 仍使整轮未通过，不能被执行报告过滤掩盖");
+            assertEquals(2, report(result).getJSONArray("cases").size());
+            assertFalse(report(result).getJSONArray("cases").stream()
+                    .anyMatch(item -> ((JSONObject) item).getString("sql").startsWith("DELETE")));
+            for (int index : List.of(0, 1)) for (String side : List.of("source", "target")) {
+                JSONObject evidence = entry(result, index).getJSONObject(side);
+                assertEquals("SUCCESS", evidence.getString("execution"));
+                assertEquals("SUCCESS", evidence.getString("rollback"));
+                assertEquals("PASS", evidence.getString("restoration"));
+            }
+            assertOriginal(fixture);
         }
     }
 
@@ -73,7 +105,7 @@ public class DmlVerificationRunTest {
             });
             var result = run(fixture, List.of(examples().cases().get(2)), runner);
             assertEquals(2, result.exitCode());
-            assertEquals("NOT_EXECUTED", entry(result, 0).getString("verification"));
+            assertNoExecutedCases(result);
             assertEquals("COMPLETED", report(result).getString("runStatus"));
             assertOriginal(fixture);
         }
@@ -185,9 +217,9 @@ public class DmlVerificationRunTest {
                             original.probe().expectedBefore(), original.probe().expectedAfter()));
             var source = new VerificationConfig.DataSource("source", "org.h2.Driver", url, "sa", "test-secret", 1000, 5000);
             var target = new VerificationConfig.DataSource("target", "org.h2.Driver", url, "sa", "test-secret", 1000, 5000);
-            var config = new VerificationConfig(null, directory.resolve("quoted"), 30, 5, 4096, List.of(),
-                    source, target, 1, directory.resolve("quoted-cases.json"), List.of("demo_order"), List.of());
-            DmlVerificationRun runner = new DmlVerificationRun(datasource -> {
+            var config = new VerificationConfig(null, directory.resolve("quoted"), 30, 5, 4096,
+                    source, target, 1, directory.resolve("quoted-cases.json"));
+            DmlSideExecutor.ConnectionFactory connections = datasource -> {
                 Connection delegate = DriverManager.getConnection(datasource.jdbcUrl(), datasource.username(), datasource.password());
                 DatabaseMetaData metadata = delegate.getMetaData();
                 DatabaseMetaData mysql = (DatabaseMetaData) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -215,7 +247,8 @@ public class DmlVerificationRunTest {
                             }
                             return Tracking.invoke(delegate, method, args);
                         });
-            });
+            };
+            DmlVerificationRun runner = new DmlVerificationRun(connections);
             var result = runner.run(config, new DmlManifest(List.of(query), List.of(), 1));
             assertEquals(0, result.exitCode(), report(result).toJSONString());
             for (String side : List.of("source", "target")) {
@@ -232,8 +265,9 @@ public class DmlVerificationRunTest {
                         query.parameters(), query.expectedAffectedRows(), query.probe());
                 var rejected = runner.run(config, new DmlManifest(List.of(invalid), List.of(), 1));
                 assertEquals(2, rejected.exitCode());
-                for (String side : List.of("source", "target")) {
-                    JSONObject evidence = entry(rejected, 0).getJSONObject(side);
+                assertNoExecutedCases(rejected);
+                for (VerificationConfig.DataSource datasource : List.of(config.source(), config.target())) {
+                    JSONObject evidence = sideEvidence(connections, datasource, invalid, config);
                     assertFalse(evidence.getBooleanValue("dmlAttempted"));
                     assertEquals("NOT_EXECUTED", evidence.getString("execution"));
                     assertTrue(evidence.getJSONArray("errors").toJSONString().contains(
@@ -354,7 +388,7 @@ public class DmlVerificationRunTest {
                 assertEquals("STOPPED", report.getString("runStatus"));
                 assertEquals("FAIL", entry(result, 0).getString("verification"));
                 assertEquals("NOT_EXECUTED", entry(result, 0).getJSONObject("target").getString("execution"));
-                assertEquals("NOT_EXECUTED", entry(result, 1).getString("verification"));
+                assertEquals(1, report.getJSONArray("cases").size(), "未开始的后续写入不进入执行报告");
                 assertEquals(1, tracking.opened.get());
                 assertEquals(1, tracking.closed.get());
                 if (fault == Fault.DISCONNECT) {
@@ -385,15 +419,14 @@ public class DmlVerificationRunTest {
             execute(fixture.target, "CREATE TABLE other_order(id INTEGER PRIMARY KEY,status VARCHAR(40))");
             DmlVerificationRun.Result result = run(fixture, invalid, new DmlVerificationRun());
             assertEquals(0, result.passed());
-            for (int index = 0; index < invalid.size(); index++) {
-                assertFalse(entry(result, index).getJSONObject("source").getBooleanValue("dmlAttempted"));
-                assertFalse(entry(result, index).getJSONObject("target").getBooleanValue("dmlAttempted"));
-            }
+            assertEquals(2, result.exitCode());
+            assertNoExecutedCases(result);
+            for (DmlCase query : invalid) assertRejectedBeforeWrite(fixture, query);
             assertOriginal(fixture);
         }
     }
 
-    @Test void completeCompositeKeysAreRequiredAndAllowedTablesAreSchemaSpecific() throws Exception {
+    @Test void completeCompositeKeysAreRequiredAndProbeMustUseTheSameSchema() throws Exception {
         try (Fixture fixture = new Fixture()) {
             for (Connection connection : List.of(fixture.source, fixture.target)) {
                 execute(connection, "CREATE TABLE composite_order(id INTEGER,tenant INTEGER,status VARCHAR(40),PRIMARY KEY(id,tenant))");
@@ -404,18 +437,19 @@ public class DmlVerificationRunTest {
             }
             DmlCase sample = update();
             DmlCase forbidden = new DmlCase(sample.id(), sample.sql().replace("demo_order", "other_schema.demo_order"), sample.parameters(),
-                    1, new DmlCase.Probe(sample.probe().sql().replace("demo_order", "other_schema.demo_order"), sample.probe().parameters(),
+                    1, new DmlCase.Probe(sample.probe().sql(), sample.probe().parameters(),
                     sample.probe().columnTypes(), sample.probe().expectedBefore(), sample.probe().expectedAfter()));
             DmlVerificationRun.Result rejected = run(fixture, List.of(forbidden), new DmlVerificationRun());
-            assertFalse(entry(rejected, 0).getJSONObject("source").getBooleanValue("dmlAttempted"));
+            assertEquals(2, rejected.exitCode());
+            assertNoExecutedCases(rejected);
+            assertRejectedBeforeWrite(fixture, forbidden);
             DmlCase composite = new DmlCase("composite", "UPDATE composite_order SET status = ? WHERE id = ? AND tenant = ?",
                     List.of(new QueryParameter(JDBCType.VARCHAR, "new"), new QueryParameter(JDBCType.INTEGER, 1), new QueryParameter(JDBCType.INTEGER, 2)),
                     1, new DmlCase.Probe("SELECT id,tenant,status FROM composite_order WHERE id = ? AND tenant = ?",
                     List.of(new QueryParameter(JDBCType.INTEGER, 1), new QueryParameter(JDBCType.INTEGER, 2)),
                     List.of(JDBCType.INTEGER, JDBCType.INTEGER, JDBCType.VARCHAR), List.of(List.of(1, 2, "old")), List.of(List.of(1, 2, "new"))));
             VerificationConfig base = fixture.config(1024);
-            VerificationConfig config = new VerificationConfig(null, base.output(), base.rows(), base.queryTimeoutSeconds(), base.maxResultBytes(),
-                    List.of(), base.source(), base.target(), 1, base.dmlCases(), List.of("composite_order"), List.of());
+            VerificationConfig config = new VerificationConfig(null, base.output(), base.rows(), base.queryTimeoutSeconds(), base.maxResultBytes(), base.source(), base.target(), 1, base.dmlCases());
             DmlVerificationRun.Result result = new DmlVerificationRun().run(config, new DmlManifest(List.of(composite), List.of(), 1));
             assertEquals(0, result.exitCode(), report(result).toString());
         }
@@ -424,9 +458,14 @@ public class DmlVerificationRunTest {
     @Test void oversizedBeforeStopsOnlyThatSideWithoutAttemptingWrites() throws Exception {
         try (Fixture fixture = new Fixture()) {
             DmlVerificationRun.Result result = new DmlVerificationRun().run(fixture.config(1), new DmlManifest(List.of(update()), List.of(), 1));
-            JSONObject source = entry(result, 0).getJSONObject("source");
-            assertFalse(source.getBooleanValue("dmlAttempted"));
-            assertEquals("PASS", source.getString("cleanup"));
+            assertNoExecutedCases(result);
+            VerificationConfig config = fixture.config(1);
+            for (VerificationConfig.DataSource datasource : List.of(config.source(), config.target())) {
+                JSONObject evidence = sideEvidence(null, datasource, update(), config);
+                assertFalse(evidence.getBooleanValue("dmlAttempted"));
+                assertEquals("PASS", evidence.getString("cleanup"));
+                assertEquals("INCONCLUSIVE", evidence.getString("baseline"));
+            }
             assertEquals(2, result.exitCode());
             assertOriginal(fixture);
         }
@@ -440,9 +479,8 @@ public class DmlVerificationRunTest {
             }
             DmlVerificationRun.Result result = run(fixture, List.of(update()), new DmlVerificationRun());
             assertEquals(2, result.exitCode());
-            for (String side : List.of("source", "target")) {
-                assertFalse(entry(result, 0).getJSONObject(side).getBooleanValue("dmlAttempted"));
-            }
+            assertNoExecutedCases(result);
+            assertRejectedBeforeWrite(fixture, update());
             assertOriginal(fixture);
         }
     }
@@ -455,8 +493,8 @@ public class DmlVerificationRunTest {
             }
             DmlVerificationRun.Result result = run(fixture, List.of(update()), new DmlVerificationRun());
             assertEquals(2, result.exitCode());
-            assertFalse(entry(result, 0).getJSONObject("source").getBooleanValue("dmlAttempted"));
-            assertFalse(entry(result, 0).getJSONObject("target").getBooleanValue("dmlAttempted"));
+            assertNoExecutedCases(result);
+            assertRejectedBeforeWrite(fixture, update());
             assertOriginal(fixture);
         }
     }
@@ -527,7 +565,7 @@ public class DmlVerificationRunTest {
                 if (opens.incrementAndGet() == 3) {
                     assertOriginal(fixture);
                     try (Stream<Path> paths = Files.list(config.output())) {
-                        Path journal = paths.findFirst().orElseThrow().resolve("cases.jsonl");
+                        Path journal = paths.findFirst().orElseThrow().resolve(".cases.jsonl.tmp");
                         assertEquals(1, Files.readAllLines(journal).size());
                     } catch (IOException exception) { throw new SQLException(exception); }
                 }
@@ -542,6 +580,32 @@ public class DmlVerificationRunTest {
 
     private DmlVerificationRun.Result run(Fixture fixture, List<DmlCase> cases, DmlVerificationRun runner) throws Exception {
         return runner.run(fixture.config(1024), new DmlManifest(cases, List.of(), cases.size()));
+    }
+
+    /** 公开报告过滤预检失败后，直接核对执行器证据，避免丢失“未尝试写入”的安全证明。 */
+    private void assertRejectedBeforeWrite(Fixture fixture, DmlCase query) throws Exception {
+        VerificationConfig config = fixture.config(1024);
+        try { DmlGuard.check(query, config.rows()); }
+        catch (IllegalArgumentException rejected) { return; }
+        for (VerificationConfig.DataSource datasource : List.of(config.source(), config.target())) {
+            JSONObject evidence = sideEvidence(null, datasource, query, config);
+            assertFalse(evidence.getBooleanValue("dmlAttempted"), evidence.toJSONString());
+            assertEquals("PASS", evidence.getString("cleanup"));
+        }
+    }
+
+    private static JSONObject sideEvidence(DmlSideExecutor.ConnectionFactory connections,
+                                          VerificationConfig.DataSource datasource, DmlCase query,
+                                          VerificationConfig config) {
+        DmlSideExecutor executor = connections == null ? new DmlSideExecutor() : new DmlSideExecutor(connections);
+        return JSON.parseObject(JSON.toJSONString(executor.execute(datasource, query,
+                DmlGuard.check(query, config.rows()), config, new DmlTableCheck.Cache()).evidence()));
+    }
+
+    private void assertNoExecutedCases(DmlVerificationRun.Result result) throws IOException {
+        JSONObject report = report(result);
+        assertEquals(0, report.getJSONArray("cases").size());
+        assertEquals(0, report.getJSONObject("summary").getIntValue("reportedCases"));
     }
 
     private static DmlManifest examples() { return new DmlManifestReader().read(Path.of("../examples/verifier/dml-cases.design.json")); }
@@ -578,10 +642,10 @@ public class DmlVerificationRunTest {
             }
         }
         private VerificationConfig config(long bytes) {
-            return new VerificationConfig(null, directory.resolve("out-" + name), 30, 5, bytes, List.of(),
+            return new VerificationConfig(null, directory.resolve("out-" + name), 30, 5, bytes,
                     new VerificationConfig.DataSource("source", "org.h2.Driver", "jdbc:h2:mem:s" + name, "sa", "source-secret", 1000, 5000),
                     new VerificationConfig.DataSource("target", "org.h2.Driver", "jdbc:h2:mem:t" + name, "sa", "target-secret", 1000, 5000),
-                    1, directory.resolve("cases.json"), List.of("demo_order"), List.of());
+                    1, directory.resolve("cases.json"));
         }
         @Override public void close() throws SQLException { source.close(); target.close(); }
     }

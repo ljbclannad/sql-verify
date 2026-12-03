@@ -5,9 +5,15 @@ import com.kairui.tools.sqlexport.model.ExtractedSql;
 import com.kairui.tools.sqlexport.template.SqlTemplateLanguageDriver;
 import com.kairui.tools.sqlexport.template.XmlSqlExpander;
 import net.sf.jsqlparser.JSQLParserException;
+import net.sf.jsqlparser.expression.Alias;
+import net.sf.jsqlparser.parser.CCJSqlParser;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.parser.SimpleNode;
+import net.sf.jsqlparser.parser.ParseException;
 import net.sf.jsqlparser.parser.Token;
+import net.sf.jsqlparser.parser.TokenMgrException;
+import net.sf.jsqlparser.statement.select.FromItem;
+import net.sf.jsqlparser.statement.select.SelectItem;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.xml.sax.InputSource;
@@ -24,7 +30,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-/** 为 MySQL 保留字标识符补反引号；仅修改语法树确认的表名、列名位置，保留原 SQL 排版。 */
+/** 为 MySQL 保留字标识符补反引号；仅修改语法树确认的表名、列名及别名位置，保留原 SQL 排版。 */
 public final class SqlKeywordQuoter {
     // 来源：https://dev.mysql.com/doc/refman/8.0/en/keywords.html，包含历史保留字及 _FILENAME。
     private static final Set<String> RESERVED = Arrays.stream("""
@@ -51,6 +57,7 @@ public final class SqlKeywordQuoter {
             UNSIGNED UPDATE USAGE USE USING UTC_DATE UTC_TIME UTC_TIMESTAMP VALUES VARBINARY VARCHAR
             VARCHARACTER VARYING VIRTUAL WHEN WHERE WHILE WINDOW WITH WRITE XOR YEAR_MONTH ZEROFILL _FILENAME
             """.split("\\s+")).filter(StrUtil::isNotBlank).collect(Collectors.toUnmodifiableSet());
+    private static final Set<String> ADAPTATION_KEYWORDS = Set.of("SQL", "DESCRIBE", "SHOW", "KEY", "READ", "USAGE", "FORCE");
     private static final Pattern PARAMETER = Pattern.compile("[#$]\\{[^}]*}");
 
     private SqlKeywordQuoter() { }
@@ -61,14 +68,14 @@ public final class SqlKeywordQuoter {
         sql.parameterizedSql = quote(sql.parameterizedSql);
         sql.sql = quote(sql.sql);
         sql.variants = sql.variants.stream().map(variant -> new XmlSqlExpander.Variant(
-                quote(variant.parameterizedSql()), quote(variant.sql()))).toList();
+                quote(variant.parameterizedSql()), quote(variant.sql()), variant.parameterPaths())).toList();
     }
 
-    /** 只在能够完整解析的 SQL 中添加引号；未知语法原样保留，不猜测其标识符含义。 */
+    /** 优先解析完整 SQL；后续子句有错误时，只处理能够单独解析的 SELECT 列清单。 */
     public static String quote(String sql) {
         if (StrUtil.isBlank(sql)) return sql;
         Set<Integer> positions = positions(sql);
-        return positions == null ? sql : insert(sql, positions);
+        return insert(sql, positions == null ? selectListPositions(sql) : positions);
     }
 
     /** XML 先投影成 SQL 定位，失败时按文本节点解析常见条件/赋值片段；属性与参数名不参与改写。 */
@@ -157,11 +164,10 @@ public final class SqlKeywordQuoter {
             for (int position : positions) if (position >= prefix.length()) local.add(position - prefix.length());
             return insert(text, local);
         }
-        return text;
+        return insert(text, selectListPositions(body));
     }
 
-    /** 参数先等长屏蔽；语法树 token 的行列位置映射回原文，字符串、注释、函数与已有引号不命中。 */
-    private static Set<Integer> positions(String sql) {
+    private static String maskParameters(String sql) {
         char[] masked = sql.toCharArray();
         Matcher matcher = PARAMETER.matcher(sql);
         while (matcher.find()) {
@@ -170,32 +176,120 @@ public final class SqlKeywordQuoter {
             }
             masked[matcher.start()] = '?';
         }
+        return new String(masked);
+    }
+
+    /** 参数先等长屏蔽；语法树 token 的行列位置映射回原文，字符串、注释、函数与已有引号不命中。 */
+    private static Set<Integer> positions(String sql) {
+        String parseSql = maskParameters(sql);
         try {
-            SimpleNode root = (SimpleNode) CCJSqlParserUtil.parseAST(new String(masked));
-            Set<Integer> positions = new TreeSet<>();
-            collect(root, sql, positions);
-            return positions;
+            return collectPositions(parseSql, sql);
         } catch (JSQLParserException e) {
-            return null;
+            // FORCE 等词不能直接作为裸标识符解析；仅在词法层等长替换，再由语法树确认引用位置。
+            try {
+                String escaped = maskAdaptationKeywords(parseSql);
+                return escaped.equals(parseSql) ? null : collectPositions(escaped, sql);
+            } catch (JSQLParserException | ParseException | TokenMgrException ignored) {
+                return null;
+            }
         }
+    }
+
+    /** 用顶层 FROM 确定列清单的边界，只对独立解析成功的列清单应用引用。 */
+    private static Set<Integer> selectListPositions(String sql) {
+        try {
+            CCJSqlParser parser = new CCJSqlParser(maskParameters(sql));
+            if (!parser.getNextToken().image.equalsIgnoreCase("SELECT")) return Set.of();
+            int depth = 0;
+            for (Token token = parser.getNextToken(); token.kind != 0; token = parser.getNextToken()) {
+                if (token.image.equals("(")) depth++;
+                else if (token.image.equals(")")) depth--;
+                else if (depth == 0 && token.image.equalsIgnoreCase("FROM")) {
+                    int end = offset(sql, token.beginLine, token.beginColumn);
+                    if (end < 0) return Set.of();
+                    Set<Integer> result = positions(sql.substring(0, end));
+                    return result == null ? Set.of() : result;
+                }
+                if (depth < 0 || token.image.equals(";")) return Set.of();
+            }
+        } catch (ParseException | TokenMgrException ignored) {
+            // 无法安全定位列清单时保留原文。
+        }
+        return Set.of();
+    }
+
+    private static Set<Integer> collectPositions(String parseSql, String originalSql) throws JSQLParserException {
+        SimpleNode root = (SimpleNode) CCJSqlParserUtil.parseAST(parseSql);
+        Set<Integer> positions = new TreeSet<>();
+        collect(root, originalSql, positions);
+        return positions;
+    }
+
+    /** 词法 token 不包含字符串内部及注释内容；等长替换保留原 SQL 的行列定位。 */
+    private static String maskAdaptationKeywords(String sql) throws ParseException {
+        CCJSqlParser parser = new CCJSqlParser(sql);
+        List<Token> tokens = new ArrayList<>();
+        for (Token token = parser.getNextToken(); token.kind != 0; token = parser.getNextToken()) tokens.add(token);
+        char[] masked = sql.toCharArray();
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (!ADAPTATION_KEYWORDS.contains(token.image.toUpperCase(Locale.ROOT))) continue;
+            // MySQL 索引提示 FORCE INDEX / FORCE KEY 属于语法，不能作为标识符屏蔽。
+            if (token.image.equalsIgnoreCase("FORCE") && i + 1 < tokens.size()
+                    && Set.of("INDEX", "KEY").contains(tokens.get(i + 1).image.toUpperCase(Locale.ROOT))) {
+                i++;
+                continue;
+            }
+            int start = offset(sql, token.beginLine, token.beginColumn);
+            if (start >= 0) Arrays.fill(masked, start, start + token.image.length(), 'q');
+        }
+        return new String(masked);
     }
 
     private static void collect(SimpleNode node, String sql, Set<Integer> positions) {
         if (node.toString().equals("Column") || node.toString().equals("TableName")) {
+            Token first = node.jjtGetFirstToken();
             Token end = node.jjtGetLastToken();
-            for (Token token = node.jjtGetFirstToken(); token != null; token = token.next) {
-                if (RESERVED.contains(token.image.toUpperCase(Locale.ROOT))) {
-                    int start = offset(sql, token.beginLine, token.beginColumn);
-                    int finish = start + token.image.length();
-                    if (start >= 0 && finish <= sql.length() && sql.regionMatches(start, token.image, 0, token.image.length())) {
-                        positions.add(start);
-                        positions.add(finish);
-                    }
+            // 未限定且未引用的 DUAL 是 MySQL 伪表；schema.DUAL 仍按实际表名引用。
+            boolean pseudoTable = node.toString().equals("TableName") && first == end
+                    && first.image.equalsIgnoreCase("DUAL")
+                    && node.jjtGetParent() instanceof SimpleNode parent && parent.toString().equals("PlainSelect");
+            if (!pseudoTable) {
+                for (Token token = first; token != null; token = token.next) {
+                    collectIdentifier(token, sql, positions);
+                    if (token == end) break;
                 }
-                if (token == end) break;
             }
         }
+        collectAlias(node, sql, positions);
         for (int i = 0; i < node.jjtGetNumChildren(); i++) collect((SimpleNode) node.jjtGetChild(i), sql, positions);
+    }
+
+    /** 别名不独立生成 AST 节点；按 SelectItem 尾部或 FromItem 后继 token 定位，不能把 AS 类型名当别名。 */
+    private static void collectAlias(SimpleNode node, String sql, Set<Integer> positions) {
+        Object value = node.jjtGetValue();
+        Alias alias;
+        Token token;
+        if (value instanceof SelectItem<?> item) {
+            alias = item.getAlias();
+            token = node.jjtGetLastToken();
+        } else if (value instanceof FromItem item) {
+            alias = item.getAlias();
+            token = node.jjtGetLastToken().next;
+            if (token != null && token.image.equalsIgnoreCase("AS")) token = token.next;
+        } else return;
+        if (alias != null && token != null && token.image.equals(alias.getName())) collectIdentifier(token, sql, positions);
+    }
+
+    private static void collectIdentifier(Token token, String sql, Set<Integer> positions) {
+        int start = offset(sql, token.beginLine, token.beginColumn);
+        int finish = start + token.image.length();
+        if (start < 0 || finish > sql.length()) return;
+        String original = sql.substring(start, finish);
+        if (RESERVED.contains(original.toUpperCase(Locale.ROOT))) {
+            positions.add(start);
+            positions.add(finish);
+        }
     }
 
     /** JSQLParser 的列号按字符计数；CRLF 作为一次换行，保留制表符与原排版。 */

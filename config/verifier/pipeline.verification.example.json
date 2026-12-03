@@ -1,14 +1,6 @@
 {
+  "queries": "../../build/sql-generated/replace-with-run-directory/querys.json",
   "output": "../../build/sql-verification",
-  "rows": 30,
-  "concurrency": 16,
-  "queryTimeoutSeconds": 30,
-  "maxResultBytes": 5242880,
-  "comparison": {
-    "orderedQueryIds": [],
-    "stableRangeQueryIds": [],
-    "expectedEmptyQueryIds": []
-  },
   "datasources": {
     "source": {
       "driverClassName": "com.mysql.cj.jdbc.Driver",

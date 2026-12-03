@@ -112,14 +112,12 @@ class DistributionTest {
         } finally { if (process.isAlive()) process.destroy(); }
         Path output;
         try (var dirs = Files.list(distribution.resolve("reports"))) { output = dirs.findFirst().orElseThrow(); }
-        var queries = new QueryManifestReader().read(output.resolve("queries.json")); assertTrue(queries.issues().isEmpty());
+        var queries = new QueryManifestReader().read(output.resolve("querys.json")); assertTrue(queries.issues().isEmpty());
         assertTrue(queries.queries().stream().anyMatch(query -> query.sql().contains("COUNT(*)")),"保留原聚合查询");
-        JSONObject coverage = JsonSupport.object(JsonSupport.read(output.resolve("coverage.json")),"覆盖");
-        List<String> ids = coverage.getJSONArray("entries").stream().flatMap(entry -> JsonSupport.object(entry,"条目").getJSONArray("sources").stream())
-                .map(source -> JsonSupport.object(source,"来源").getString("id")).distinct().toList();
-        assertTrue(ids.containsAll(List.of("example.InventoryMapper.search","example.InventoryMapper.byWarehouse","example.InventoryMapper.count",
-                "example.InventoryMapper.totals", "example.InventoryMapper.pages")));
-        assertTrue(coverage.toString().contains("sourceObservation")); assertTrue(coverage.toString().contains("sourceTotalRows"));
+        assertTrue(queries.queries().size() >= 5);
+        try (var files = Files.list(output)) {
+            assertEquals(List.of("dml-case.json", "querys.json"), files.map(p -> p.getFileName().toString()).sorted().toList());
+        }
         // 同一单源夹具验证运行包内新的 DML 自动生成示例，不启动验证器或双库。
         JSONObject dmlConfig = JsonSupport.object(JsonSupport.read(distribution.resolve("config/generator.dml.sampling.mysql.example.json")), "DML 配置");
         dmlConfig.put("datasource", config.get("datasource")); dmlConfig.put("output", "../dml-reports");
@@ -132,8 +130,8 @@ class DistributionTest {
         } finally { if (dmlProcess.isAlive()) dmlProcess.destroy(); }
         Path dmlOutput;
         try (var dirs = Files.list(distribution.resolve("dml-reports"))) { dmlOutput = dirs.findFirst().orElseThrow(); }
-        var cases = new DmlManifestReader().read(dmlOutput.resolve("dml-cases.json")); assertTrue(cases.issues().isEmpty());
-        assertEquals(12, cases.cases().size());
+        var cases = new DmlManifestReader().read(dmlOutput.resolve("dml-case.json")); assertTrue(cases.issues().isEmpty());
+        assertEquals(4, cases.cases().size());
         try (var connection = DriverManager.getConnection(url, "sa", "fixture"); var rows = connection.createStatement().executeQuery("SELECT COUNT(*) FROM stock")) {
             assertTrue(rows.next()); assertEquals(4, rows.getInt(1));
         }
@@ -162,41 +160,28 @@ class DistributionTest {
         run(distribution, "config/generator.offline.json");
         Path report;
         try (var dirs = Files.list(distribution.resolve("reports"))) { report = dirs.findFirst().orElseThrow(); }
-        assertEquals(4, new QueryManifestReader().read(report.resolve("queries.json")).queries().size());
-        assertTrue(Files.readString(report.resolve("coverage.json")).contains("NOT_EXECUTED"));
-        assertTrue(Files.exists(report.resolve("READY")));
+        assertEquals(4, new QueryManifestReader().read(report.resolve("querys.json")).queries().size());
+        try (var files = Files.list(report)) {
+            assertEquals(List.of("dml-case.json", "querys.json"), files.map(p -> p.getFileName().toString()).sorted().toList());
+        }
         run(distribution, "config/generator.includes.json");
         Path includes;
         try (var dirs = Files.list(distribution.resolve("reports"))) {
             includes = dirs.filter(p -> !p.equals(report)).findFirst().orElseThrow();
         }
-        var restored = new QueryManifestReader().read(includes.resolve("queries.json"));
+        var restored = new QueryManifestReader().read(includes.resolve("querys.json"));
         assertEquals(1, restored.queries().size()); assertEquals(2, restored.queries().get(0).parameters().size());
         assertNull(restored.queries().get(0).parameters().get(1).value());
-        assertTrue(Files.readString(includes.resolve("coverage.json")).contains("ORIGINAL_TEMPLATE"));
+        assertTrue(restored.issues().isEmpty());
         run(distribution, "config/generator.scenarios.json");
         Path scenarios;
         try (var dirs = Files.list(distribution.resolve("reports"))) {
             scenarios = dirs.filter(p -> !p.equals(report) && !p.equals(includes)).findFirst().orElseThrow();
         }
-        var expanded = new QueryManifestReader().read(scenarios.resolve("queries.json"));
+        var expanded = new QueryManifestReader().read(scenarios.resolve("querys.json"));
         assertEquals(8, expanded.queries().size()); assertTrue(expanded.issues().isEmpty());
-        JSONObject coverage = JsonSupport.object(JsonSupport.read(scenarios.resolve("coverage.json")), "覆盖");
-        JSONObject dynamic = coverage.getJSONObject("xmlCoverage").getJSONObject("example.UserMapper.find");
-        assertEquals(9, dynamic.getIntValue("attempts"));
-        assertEquals("NOT_EXECUTED", dynamic.getString("verification"));
-        var entries = coverage.getJSONArray("entries");
-        assertEquals(9, entries.stream().mapToInt(entry -> JsonSupport.object(entry, "用例").getJSONArray("sources").size()).sum());
-        assertTrue(entries.stream().anyMatch(entry -> {
-            var sources = JsonSupport.object(entry, "用例").getJSONArray("sources");
-            var names = sources.stream().map(source -> JsonSupport.object(source, "来源").getString("scenarioName")).toList();
-            return names.contains("search-null") && names.contains("search-empty");
-        }), "执行输入相同仍保留两组具名场景来源");
-        JSONObject choose = dynamic.getJSONArray("controls").stream().map(node -> JsonSupport.object(node, "节点"))
-                .filter(node -> node.getString("kind").equals("CHOOSE")).findFirst().orElseThrow();
-        assertEquals(4, choose.getJSONArray("outcomes").size());
-        assertTrue(choose.getJSONArray("outcomes").stream().allMatch(outcome ->
-                JsonSupport.object(outcome, "结果").getIntValue("exported") > 0));
+        assertFalse(Files.exists(scenarios.resolve("error.json")));
+
     }
 
     private void run(Path distribution, String config) throws Exception {

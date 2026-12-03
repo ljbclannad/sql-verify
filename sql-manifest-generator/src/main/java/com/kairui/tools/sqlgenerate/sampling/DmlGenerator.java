@@ -25,6 +25,41 @@ public final class DmlGenerator {
         Collision(String message) { super(message); }
     }
 
+    /** 与行值无关的限制在取样前检查，避免对整表重复回查后才得出同一结论。 */
+    static void validateStructure(SqlShape.Shape shape, JdbcSamples.Table table) {
+        if (table.columns().values().stream().anyMatch(column -> column.type() == null)) {
+            throw new IllegalArgumentException("DML 表含未知类型");
+        }
+        Set<String> written = new LinkedHashSet<>();
+        shape.writes().keySet().forEach(name -> written.add(column(table, name)));
+        shape.fixedWrites().keySet().forEach(name -> written.add(column(table, name)));
+        shape.increments().keySet().forEach(name -> written.add(column(table, name)));
+        if (!shape.inConditions().isEmpty()) {
+            if (!shape.operation().equals("UPDATE") || shape.inConditions().size() != 1
+                    || !shape.conditions().isEmpty() || !shape.filters().isEmpty()) {
+                throw new IllegalArgumentException("IN 写入只支持单个完整单列唯一键条件");
+            }
+            String column = column(table, shape.inConditions().keySet().iterator().next());
+            if (table.keys().stream().noneMatch(key -> key.equals(List.of(column)))) {
+                throw new IllegalArgumentException("IN 必须覆盖完整单列主键或唯一键");
+            }
+            if (table.keys().stream().flatMap(List::stream).anyMatch(written::contains)) {
+                throw new IllegalArgumentException("IN 批次不能修改主键或唯一键字段，避免跨行唯一约束相互影响");
+            }
+            return;
+        }
+        Set<String> locator = canonical(table, shape.operation().equals("INSERT") ? shape.writes() : shape.conditions()).keySet();
+        List<List<String>> keys = table.keys().stream().filter(locator::containsAll).toList();
+        if (keys.isEmpty()) throw new IllegalArgumentException("DML 未使用完整非空主键/唯一键定位");
+        if (shape.operation().equals("UPDATE") && keys.stream().allMatch(key -> key.stream().anyMatch(written::contains))) {
+            throw new IllegalArgumentException("UPDATE 不允许修改定位键");
+        }
+        if (shape.operation().equals("INSERT") && table.columns().values().stream()
+                .anyMatch(column -> !written.contains(column.name()) && (!column.nullable() || column.defaultValue() != null))) {
+            throw new IllegalArgumentException("INSERT 缺少必填字段或依赖默认值");
+        }
+    }
+
     public static Prepared prepare(SqlShape.Shape original, List<QueryParameter> parameters,
                             JdbcSamples samples, int expected) throws Exception {
         if (!original.inConditions().isEmpty()) return prepareIn(original, parameters, samples, expected);

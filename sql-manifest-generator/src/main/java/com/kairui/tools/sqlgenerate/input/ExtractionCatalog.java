@@ -1,6 +1,5 @@
 package com.kairui.tools.sqlgenerate.input;
 
-import com.kairui.tools.sqlgenerate.config.GeneratorConfig;
 import com.kairui.tools.sqlgenerate.support.JsonSupport;
 
 import com.alibaba.fastjson2.JSONObject;
@@ -14,7 +13,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 将一轮提取产物读成 SQL 定义目录，并根据生成配置选择无歧义的定义。
+ * 将一轮提取产物读成 SQL 定义目录，保留全部来源定义并隔离单条输入错误。
  * 例如读取 {@code build/sql-export/run-demo/} 下的 {@code sql.json}，
  * 提取错误和 Java 静态片段由提取报告说明，不在生成器中重复读取。
  * 本类不连接数据库、不填充业务参数；展示 SQL 中的值和变体顺序不用于恢复参数。
@@ -52,7 +51,7 @@ public final class ExtractionCatalog {
         }
     }
     /**
-     * 一轮提取输入的读取结果；这里保存全部定义，尚未经过 {@link #select} 的来源选择。
+     * 一轮提取输入的读取结果；这里保存全部定义，尚未汇总输入警告。
      *
      * @param definitions 按 sql.json 顺序读取的定义列表；例如两个 Mapper 方法对应两条 Definition，同 ID 定义也会保留
      * @param fingerprint sql.json 完整文本的 SHA-256 十六进制摘要，用于输出报告的 {@code inputFingerprint}；
@@ -62,54 +61,49 @@ public final class ExtractionCatalog {
 
     /** 读取指定轮次目录；sql.json 必须存在且为数组，文件读取或格式校验失败时向调用方抛出异常。 */
     public static Catalog read(Path directory) throws IOException {
-        Path sqlFile = directory.resolve("sql.json");
+        Path sqlFile = Files.isDirectory(directory) ? directory.resolve("sql.json") : directory;
         List<Definition> definitions = new ArrayList<>();
+        int index = 0;
         for (Object item : JsonSupport.array(JsonSupport.read(sqlFile), "sql.json")) {
-            JSONObject entry = JsonSupport.object(item, "提取定义");
-            definitions.add(new Definition(JsonSupport.text(entry, "id"),
-                    JsonSupport.text(entry, "sourceType"), JsonSupport.optional(entry, "source", ""),
-                    JsonSupport.optional(entry, "databaseId", ""), optionalText(entry, "template"),
-                    optionalText(entry, "parameterizedSql"), JsonSupport.optional(entry, "status", "UNKNOWN"),
-                    entry));
+            index++;
+            try {
+                JSONObject entry = JsonSupport.object(item, "提取定义");
+                definitions.add(new Definition(JsonSupport.text(entry, "id"),
+                        JsonSupport.text(entry, "sourceType"), JsonSupport.optional(entry, "source", ""),
+                        JsonSupport.optional(entry, "databaseId", ""), optionalText(entry, "template"),
+                        optionalText(entry, "parameterizedSql"), JsonSupport.optional(entry, "status", "UNKNOWN"), entry));
+            } catch (IllegalArgumentException error) {
+                // 单条输入格式错误必须留下位置及原因，不能阻止后续合法 SQL 参与生成。
+                JSONObject original = item instanceof JSONObject entry ? new JSONObject(entry) : new JSONObject();
+                original.put("inputError", error.getMessage());
+                original.put("inputLocation", index);
+                definitions.add(new Definition("input-entry-" + index, "UNKNOWN", "sql.json[" + index + "]", "",
+                        rawText(original, "template"), rawText(original, "parameterizedSql"), "INVALID_INPUT", original));
+            }
         }
         return new Catalog(List.copyOf(definitions), JsonSupport.hash(Files.readString(sqlFile)));
+    }
+
+    /** 非 SQL 元数据错误仍保留可辨认的原 SQL，供失败清单定位；不把错误类型强制转换为文本。 */
+    private static String rawText(JSONObject entry, String key) {
+        return entry.get(key) instanceof String text ? text : null;
     }
 
     private static String optionalText(JSONObject entry, String key) {
         return entry.get(key) == null ? null : JsonSupport.optional(entry, key, null);
     }
 
-    /** 定义冲突必须显式选择，不能用扫描顺序或文字错误信息推测哪个有效。 */
-    public static List<Definition> select(Catalog catalog, GeneratorConfig config, List<Map<String, Object>> diagnostics) {
-        Map<String, List<Definition>> grouped = new LinkedHashMap<>();
-        for (Definition definition : catalog.definitions) {
-            grouped.computeIfAbsent(definition.id, ignored -> new ArrayList<>()).add(definition);
-        }
-        List<Definition> selected = new ArrayList<>();
-        for (var group : grouped.entrySet()) {
-            GeneratorConfig.Profile profile = config.profile(group.getKey());
-            List<Definition> matches = group.getValue().stream()
-                    .filter(d -> profile.source() == null || profile.source().equals(d.source))
-                    .filter(d -> profile.databaseId() == null || profile.databaseId().equals(d.databaseId)).toList();
-            for (Definition definition : group.getValue()) {
-                if (definition.id.endsWith("!selectKey")) {
-                    diagnostic(diagnostics, definition, "AUXILIARY_STATEMENT", "selectKey 不编排或计入简单查询配额");
-                } else if (matches.size() != 1) {
-                    diagnostic(diagnostics, definition, "AMBIGUOUS_DEFINITION", "定义选择缺失或仍有冲突");
-                } else if (definition != matches.get(0)) {
-                    diagnostic(diagnostics, definition, "NOT_SELECTED", "配置未选择此来源或 databaseId");
-                } else {
-                    selected.add(definition);
-                    if (definition.original.get("error") != null || definition.original.get("combinationWarnings") instanceof List<?> warnings && !warnings.isEmpty()) {
-                        diagnostic(diagnostics, definition, "EXTRACTION_WARNING", "保留原提取警告，不将 FILLED 视为执行验证成功");
-                    }
-                }
+    /** 汇总全部定义的输入警告；同名的不同来源或方言定义均继续生成。 */
+    public static List<Definition> allDefinitions(Catalog catalog, List<Map<String, Object>> diagnostics) {
+        for (Definition definition : catalog.definitions()) {
+            if (definition.original().containsKey("inputError")) {
+                diagnostic(diagnostics, definition, "INVALID_INPUT", definition.original().getString("inputError"));
+            }
+            if (definition.original().get("error") != null || definition.original().get("combinationWarnings") instanceof List<?> warnings && !warnings.isEmpty()) {
+                diagnostic(diagnostics, definition, "EXTRACTION_WARNING", "输入保留提取警告，条件覆盖可能不完整");
             }
         }
-        for (String id : config.statements().keySet()) {
-            if (!grouped.containsKey(id)) throw new IllegalArgumentException("statement 配置引用不存在的定义");
-        }
-        return selected;
+        return catalog.definitions();
     }
 
     public static void diagnostic(List<Map<String, Object>> diagnostics, Definition definition, String code, String message) {

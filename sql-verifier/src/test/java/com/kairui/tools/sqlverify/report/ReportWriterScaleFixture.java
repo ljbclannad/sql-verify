@@ -43,6 +43,8 @@ public final class ReportWriterScaleFixture {
                 }
             }
             if (observed != total) throw new IllegalStateException("最终报告条数不一致");
+            Path csv = new CsvReportGenerator().generate(report);
+            if (Files.size(csv) <= 64L * 1024 * 1024) throw new IllegalStateException("CSV 未覆盖全部宽行结果");
             System.out.println("完成 10000 条逐行验证，最终报告字节数=" + Files.size(report));
         }
     }

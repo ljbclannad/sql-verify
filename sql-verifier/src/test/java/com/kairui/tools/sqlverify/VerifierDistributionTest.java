@@ -61,7 +61,7 @@ class VerifierDistributionTest {
     }
 
     private Map<String, Object> config() {
-        return new LinkedHashMap<>(Map.of("queries", "../queries.json", "output", "../结果 reports", "concurrency", 2,
+        return new LinkedHashMap<>(Map.of("queries", "../queries.json", "output", "../结果 reports",
                 "datasources", Map.of("source", source("source"), "target", source("target"))));
     }
 
@@ -115,12 +115,11 @@ class VerifierDistributionTest {
             path = paths.findFirst().orElseThrow().resolve("verification.json");
         }
         JSONObject report = JSON.parseObject(Files.readString(path));
-        assertTrue(Files.isRegularFile(path.resolveSibling("verification.html")));
-        assertTrue(Files.isRegularFile(path.resolveSibling("target-execution-failures.xlsx")));
-        assertTrue(Files.isDirectory(path.resolveSibling("html")));
-        List<JSONObject> lines = Files.readAllLines(path.resolveSibling(report.containsKey("cases") ? "cases.jsonl" : "queries.jsonl"))
-                .stream().map(JSON::parseObject).toList();
-        assertEquals(report.getJSONArray(report.containsKey("cases") ? "cases" : "queries"), lines);
+        assertTrue(Files.isRegularFile(path.resolveSibling("verification.csv")));
+        try (Stream<Path> files = Files.list(path.getParent())) {
+            assertEquals(List.of("verification.csv", "verification.json"),
+                    files.map(file -> file.getFileName().toString()).sorted().toList());
+        }
         return report;
     }
 
@@ -133,16 +132,16 @@ class VerifierDistributionTest {
             assertTrue(jars.stream().anyMatch(name -> name.startsWith("mysql-connector-j-")));
             assertTrue(jars.stream().anyMatch(name -> name.startsWith("sql-query-contract-")));
             assertFalse(jars.stream().anyMatch(name -> name.contains("mybatis") || name.contains("sql-extractor")
-                    || name.startsWith("h2-") || name.contains("junit")));
+                    || name.startsWith("h2-") || name.contains("junit") || name.startsWith("poi-")));
         }
-        for (String name : List.of("verification.example.json", "verification.dml.example.json")) {
+        for (String name : List.of("verification.example.json", "verification.single.example.json", "verification.dml.example.json")) {
             Path file = application.resolve("config/verifier").resolve(name);
             JSONObject config = JSON.parseObject(Files.readString(file));
             String input = config.getString(config.containsKey("queries") ? "queries" : "dmlCases");
             assertTrue(Files.isRegularFile(file.getParent().resolve(input)));
             assertTrue(config.getString("output").startsWith("../../reports/"));
             VerificationConfig.read(file, Map.of("SQL_SOURCE_PASSWORD", "source-fixture-secret",
-                    "SQL_TARGET_PASSWORD", "target-fixture-secret"));
+                    "SQL_TARGET_PASSWORD", "target-fixture-secret", "SQL_VERIFY_PASSWORD", "single-fixture-secret"));
         }
         assertFalse(Files.exists(application.resolve("config/local")));
         assertTrue(Files.isRegularFile(application.resolve("config/verifier/README.md")));
@@ -154,7 +153,7 @@ class VerifierDistributionTest {
             assertTrue(Files.isRegularFile(application.resolve(input)));
             Outcome conversion = launch(application, List.of("--report", input), true);
             assertEquals(0, conversion.code(), conversion.output());
-            assertTrue(Files.isRegularFile(application.resolve(input).resolveSibling("verification.html")));
+            assertTrue(Files.isRegularFile(application.resolve(input).resolveSibling("verification.csv")));
         }
     }
 
@@ -169,6 +168,57 @@ class VerifierDistributionTest {
         assertEquals(2, report.getJSONObject("summary").getIntValue("matchedQueries"));
         assertEquals(2, report.getJSONObject("execution").getIntValue("actualConcurrency"));
         assertFalse(Files.exists(application.resolve("结果 reports")));
+    }
+
+    @Test void singleQueryModeUsesOneDatasourceAndWritesBothReportsFromLauncher() throws Exception {
+        addH2Driver();
+        for (boolean failure : List.of(false, true)) {
+            Path work = Files.createDirectories(directory.resolve("single-" + failure));
+            Map<String, Object> config = new LinkedHashMap<>(Map.of("mode", "single", "queries", "../queries.json",
+                    "output", "../结果 reports", "datasource", source("target")));
+            writeConfig(work, config, List.of(query("empty", "SELECT 1 WHERE 1=0"),
+                    query("prefix", "SELECT X FROM SYSTEM_RANGE(1,35)"),
+                    query("last", failure ? "SELECT missing_single_column" : "SELECT 7")));
+            Outcome outcome = launch(work, List.of("--config", "配置 files/verification.json"), true);
+            assertEquals(failure ? 2 : 0, outcome.code(), outcome.output());
+            assertTrue(outcome.output().contains("单库处理查询条目 3 条，其中可执行 3 条，输入或生成错误 0 条"));
+            JSONObject report = report(work);
+            assertEquals("SINGLE_QUERY", report.getString("mode"));
+            assertEquals(failure ? 2 : 3, report.getJSONObject("summary").getIntValue("successfulQueries"));
+            assertFalse(report.getBooleanValue("comparisonImplemented"));
+            assertFalse(report.getJSONObject("datasources").containsKey("source"));
+            try (Stream<Path> paths = Files.list(work.resolve("结果 reports"))) {
+                Path reportDirectory = paths.findFirst().orElseThrow();
+                String csv = Files.readString(reportDirectory.resolve("verification.csv"));
+                assertTrue(csv.contains("单库查询"));
+                assertEquals(failure ? 2 : 3, csv.lines().filter(line -> line.contains("\"成功\"")).count());
+                assertEquals(0, csv.lines().filter(line -> line.contains("\"失败\"")).count());
+                assertEquals(0, launch(work, List.of("--report", reportDirectory.resolve("verification.json").toString()), true).code());
+            }
+        }
+    }
+
+    @Test void launcherSeparatesExecutableQueriesFromInputAndGenerationIssues() throws Exception {
+        addH2Driver();
+        for (boolean single : List.of(false, true)) {
+            Path work = Files.createDirectories(directory.resolve("issues-" + single));
+            Map<String, Object> settings = single
+                    ? Map.of("mode", "single", "queries", "../queries.json", "output", "../结果 reports", "datasource", source("target"))
+                    : config();
+            writeConfig(work, settings, List.of());
+            Files.writeString(work.resolve("queries.json"), JSON.toJSONString(Map.of(
+                    "queries", List.of(query("ready", "SELECT 1"), query("missing-parameter", "SELECT ?")),
+                    "generationIssues", List.of(Map.of("id", "generation", "sql", "SELECT ? FROM demo",
+                            "message", "缺少可恢复参数")))));
+            Outcome outcome = launch(work, List.of("--config", "配置 files/verification.json"), true);
+            assertEquals(2, outcome.code(), outcome.output());
+            assertTrue(outcome.output().contains((single ? "单库" : "")
+                    + "处理查询条目 3 条，其中可执行 1 条，输入或生成错误 2 条"), outcome.output());
+            JSONObject summary = report(work).getJSONObject("summary");
+            assertEquals(1, summary.getIntValue("reportedQueries"));
+            assertFalse(summary.containsKey("invalidQueries"));
+            assertEquals(1, report(work).getJSONArray("queries").size());
+        }
     }
 
     @Test void absentJavaHomeUsesPathAndPreservesAbsoluteConfigArgument() throws Exception {
@@ -208,16 +258,15 @@ class VerifierDistributionTest {
         Files.writeString(input, "{\"queries\":[{\"id\":\"q\",\"sequence\":1,\"comparison\":{\"status\":\"DIFFERENT\"}}]}");
         Outcome outcome = launch(work, List.of("--report", "verification.json"), true);
         assertEquals(0, outcome.code(), outcome.output());
-        assertTrue(Files.isRegularFile(work.resolve("verification.html")));
-        assertTrue(Files.isRegularFile(work.resolve("target-execution-failures.xlsx")));
-        assertTrue(outcome.output().contains("HTML 报告"));
+        assertTrue(Files.isRegularFile(work.resolve("verification.csv")));
+        assertTrue(outcome.output().contains("CSV 报告"));
         assertEquals(1, launch(work, List.of("--report", "缺失.json"), true).code());
         Path blocked = Files.createDirectories(work.resolve("blocked"));
         Files.copy(input, blocked.resolve("verification.json"));
-        Files.createDirectories(blocked.resolve("verification.html"));
+        Files.createDirectories(blocked.resolve("verification.csv"));
         Outcome failure = launch(work, List.of("--report", "blocked/verification.json"), true);
         assertEquals(1, failure.code());
-        assertTrue(failure.output().contains("HTML 报告生成失败"));
+        assertTrue(failure.output().contains("CSV 报告生成失败"));
         assertTrue(failure.output().contains("JSON 证据路径"));
         assertTrue(Files.isRegularFile(blocked.resolve("verification.json")));
     }
@@ -228,8 +277,6 @@ class VerifierDistributionTest {
         Map<String, Object> config = config();
         config.remove("queries");
         config.put("dmlCases", application.resolve("examples/verifier/dml-cases.design.json").toString());
-        config.put("concurrency", 1);
-        config.put("allowedTables", List.of("demo_order"));
         Map<String, Object> sources = new LinkedHashMap<>();
         for (String side : List.of("source", "target")) {
             String url = "jdbc:h2:file:" + work.resolve(side).toAbsolutePath();
@@ -247,7 +294,8 @@ class VerifierDistributionTest {
         Outcome outcome = launch(work, List.of("--config", file.toString()), true);
         assertEquals(2, outcome.code(), outcome.output());
         assertEquals(2, report(work).getJSONObject("summary").getIntValue("passed"));
-        assertEquals(1, report(work).getJSONObject("summary").getIntValue("notExecuted"));
+        assertEquals(2, report(work).getJSONObject("summary").getIntValue("reportedCases"));
+        assertEquals(2, report(work).getJSONArray("cases").size());
         for (String side : List.of("source", "target")) {
             try (Connection connection = DriverManager.getConnection("jdbc:h2:file:" + work.resolve(side).toAbsolutePath(), "sa", side + "-fixture-secret");
                  Statement statement = connection.createStatement();

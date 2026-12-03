@@ -12,19 +12,17 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** 清单预检、双侧执行与行比较、逐条证据写出；执行和比较分别统计。 */
 public final class VerificationRun {
 
     public record Result(Path report, int queryCount, int failedSides, int invalidQueries,
-                         int matchedQueries, int differentQueries, int inconclusiveQueries) {
+                         int matchedQueries, int differentQueries, int inconclusiveQueries, boolean singleMode) {
         public boolean executionSuccessful() { return queryCount > 0 && failedSides == 0 && invalidQueries == 0; }
-        public boolean successful() { return executionSuccessful() && matchedQueries == queryCount; }
+        public boolean successful() { return executionSuccessful() && (singleMode || matchedQueries == queryCount); }
     }
 
     /** 仅由调用线程在落盘成功后累计；执行失败与最终比较结论分别计数。 */
@@ -37,6 +35,7 @@ public final class VerificationRun {
 
         private void record(ComparedQuery query) {
             failedSides += query.failedSides();
+            if (query.comparison() == null) return;
             switch (query.comparison().status()) {
                 case MATCH -> matchedQueries++;
                 case DIFFERENT -> differentQueries++;
@@ -56,28 +55,18 @@ public final class VerificationRun {
 
     /** 先预检再连接。输入或查询错误逐条记录；写盘失败停止，并尝试由连接所有者关闭资源。 */
     public Result run(VerificationConfig config, QueryManifest manifest) throws IOException {
-        // 步骤 1：校验筛选与比较声明引用的 ID，清单级配置错误在连接数据库前抛出。
-        Set<String> selected = new HashSet<>(config.queryIds());
-        Set<String> known = new HashSet<>();
-        manifest.queries().forEach(query -> known.add(query.id()));
-        manifest.issues().forEach(issue -> known.add(issue.id()));
-        if (!known.containsAll(selected)) throw new IllegalArgumentException("queryIds 含清单中不存在的查询 ID");
-        config.comparison().validate(known);
+        // 步骤 1：清单中的输入问题和有效查询都逐条保留，不按 ID 筛选。
         List<QueryCase> queries = new ArrayList<>();
-        List<QueryIssue> issues = new ArrayList<>();
-        for (QueryIssue issue : manifest.issues()) {
-            if (selected.isEmpty() || selected.contains(issue.id())) issues.add(issue);
-        }
-        // 步骤 2：逐条筛选并检查查询结构及参数数量；坏条目进入 issues，其他条目仍可执行。
+        List<QueryIssue> issues = new ArrayList<>(manifest.issues());
+        // 步骤 2：逐条检查查询结构及参数数量；坏条目进入 issues，其他条目仍可执行。
         for (QueryCase query : manifest.queries()) {
-            if (!selected.isEmpty() && !selected.contains(query.id())) continue;
             try {
                 if (QueryGuard.check(query.sql()) != query.parameters().size()) {
                     throw new IllegalArgumentException("SQL 占位符数量与参数数量不一致");
                 }
                 queries.add(query);
             } catch (IllegalArgumentException exception) {
-                issues.add(new QueryIssue(query.id(), query.sql(), exception.getMessage()));
+                issues.add(new QueryIssue(query.id(), query.sql(), exception.getMessage(), query.parameterFallback()));
             }
         }
 
@@ -91,6 +80,10 @@ public final class VerificationRun {
                 entry.put("sequence", ++sequence);
                 entry.put("id", issue.id());
                 entry.put("sql", issue.sql());
+                if (issue.parameterFallback() != null) {
+                    entry.put("parameterFallback", issue.parameterFallback().toReport());
+                    entry.put("verificationScope", "条件替换后的 SQL 未通过输入检查，尚未执行数据库验证");
+                }
                 entry.put("status", "NOT_EXECUTED");
                 entry.put("error", Map.of("stage", "INPUT", "message", issue.message()));
                 writer.append(entry);
@@ -109,14 +102,14 @@ public final class VerificationRun {
                     : runSerial(queries, issues.size(), config, sink);
             // 步骤 5：执行器返回后核对所有条目均已落盘，再生成整轮报告，避免把部分证据当成完成。
             if (writer.completedQueries() != queries.size() + issues.size()) {
-                throw new IOException("已落盘条目数与所选查询数不一致，不能生成完成报告");
+                throw new IOException("已落盘条目数与输入查询数不一致，不能生成完成报告");
             }
 
             Map<String, Object> report = new LinkedHashMap<>();
             report.put("createdAt", LocalDateTime.now().toString());
             report.put("rows", config.rows());
-            report.put("comparisonImplemented", true);
-            report.put("comparison", config.comparison());
+            report.put("comparisonImplemented", !config.singleMode());
+            if (config.singleMode()) report.put("mode", "SINGLE_QUERY");
             report.put("datasources", environments);
             report.put("execution", Map.of("requestedConcurrency", config.concurrency(),
                     "actualConcurrency", actualConcurrency, "resultOrder", actualConcurrency > 1 ? "PERSISTED" : "LOGICAL",
@@ -124,31 +117,36 @@ public final class VerificationRun {
             Map<String, Object> summary = new LinkedHashMap<>(Map.of("manifestQueries", manifest.total(), "selectedQueries", queries.size() + issues.size(),
                     "validQueries", queries.size(), "invalidQueries", issues.size(), "failedSides", statistics.failedSides,
                     "successfulSides", queries.size() * 2 - statistics.failedSides));
-            summary.putAll(statistics.comparisonReport());
+            if (config.singleMode()) {
+                summary.remove("failedSides");
+                summary.remove("successfulSides");
+                summary.put("unsuccessfulQueries", statistics.failedSides);
+                summary.put("successfulQueries", queries.size() - statistics.failedSides);
+            } else summary.putAll(statistics.comparisonReport());
             report.put("summary", summary);
             Path file = writer.finish(report);
             return new Result(file, queries.size() + issues.size(), statistics.failedSides, issues.size(),
-                    statistics.matchedQueries, statistics.differentQueries, statistics.inconclusiveQueries);
+                    statistics.matchedQueries, statistics.differentQueries, statistics.inconclusiveQueries, config.singleMode());
         }
     }
 
-    /** 显式并发为 1 或仅一条有效查询时直接执行；无有效查询时不建立数据库连接。 */
+    /** 内部并发为 1 或仅一条有效查询时直接执行；无有效查询时不建立数据库连接。 */
     private Map<String, Object> runSerial(List<QueryCase> queries, int sequenceOffset,
             VerificationConfig config, ConcurrentQueryRunner.ResultSink sink) throws IOException {
         Map<String, Object> environments = new LinkedHashMap<>();
         // 串行步骤 1：当前线程持有并最终关闭一对连接；无有效查询时 open 不加载驱动或建连。
-        try (JdbcQuerySession source = JdbcQuerySession.open(config.source(), !queries.isEmpty());
+        try (JdbcQuerySession source = config.singleMode() ? null : JdbcQuerySession.open(config.source(), !queries.isEmpty());
              JdbcQuerySession target = JdbcQuerySession.open(config.target(), !queries.isEmpty())) {
-            environments.put("source", source.environment());
+            if (!config.singleMode()) environments.put("source", source.environment());
             environments.put("target", target.environment());
             for (int index = 0; index < queries.size(); index++) {
                 QueryCase query = queries.get(index);
                 // 串行步骤 2：同一个查询及参数快照依次用于源库、目标库，不在两侧重新生成参数。
-                QuerySideResult sourceResult = source.execute(query, config);
+                QuerySideResult sourceResult = config.singleMode() ? QuerySideResult.notExecuted(null) : source.execute(query, config);
                 QuerySideResult targetResult = target.execute(query, config);
                 // 串行步骤 3：先比较双侧结果，再触发回调写盘和统计；回调不承担 SQL 执行。
                 sink.accept(ComparedQuery.compare(sequenceOffset + index + 1, 1,
-                        query, sourceResult, targetResult, config));
+                        query, sourceResult, targetResult, config.singleMode()));
             }
         }
         return environments;

@@ -55,7 +55,7 @@ final class ReportJsonStream {
             if (arrayName == null) throw new IOException("报告缺少 queries 或 cases 数组");
             boolean dml = "DML_ROLLBACK".equals(metadata.get("mode"));
             if (dml != "cases".equals(arrayName) || metadata.containsKey("mode") && !dml
-                    && !"QUERY".equals(metadata.get("mode"))) throw new IOException("报告模式与条目数组不一致");
+                    && !"QUERY".equals(metadata.get("mode")) && !"SINGLE_QUERY".equals(metadata.get("mode"))) throw new IOException("报告模式与条目数组不一致");
             return new Metadata(metadata, arrayName, count);
         } catch (RuntimeException exception) {
             // 不回显原始解析文本，避免错误输出泄漏报告内的 SQL 或参数。

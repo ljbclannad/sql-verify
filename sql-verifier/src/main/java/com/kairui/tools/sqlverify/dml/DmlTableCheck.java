@@ -33,31 +33,18 @@ final class DmlTableCheck {
     private record TableKey(Context context, Identity identity) { }
     private record TableMetadata(Set<String> columns, Map<String, Integer> types, List<Set<String>> keys, String engine) { }
 
+    /** 表结构可复用，参数定位、表身份和副作用每例重新核对；失败不发布本次读取的缓存。 */
     static CheckedTable check(Connection connection, DmlGuard.Plan plan, DmlCase query,
-                          List<String> allowedTables, int timeoutSeconds) throws SQLException {
-        return check(connection, plan, query, allowedTables, timeoutSeconds, new Cache());
-    }
-
-    /** 表结构可复用，参数定位、白名单和副作用每例重新核对；失败不发布本次读取的缓存。 */
-    static CheckedTable check(Connection connection, DmlGuard.Plan plan, DmlCase query,
-                              List<String> allowedTables, int timeoutSeconds, Cache cache) throws SQLException {
+                              int timeoutSeconds, Cache cache) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         Context context = new Context(metadata.getURL(), metadata.getUserName(), connection.getCatalog(),
                 metadata.supportsSchemasInDataManipulation() ? connection.getSchema() : null);
         Map<Lookup, Identity> pending = new LinkedHashMap<>();
-        // 实际表核对：把写入、回查和白名单解析为同一连接环境中的表身份，不能只比较 SQL 表名文本。
+        // 实际表核对：把写入与回查解析为同一连接环境中的表身份，不能只比较 SQL 表名文本。
         Identity target = resolve(connection, metadata, plan.table(), context, cache, pending);
         if (!target.equals(resolve(connection, metadata, plan.probeTable(), context, cache, pending))) {
             fail("DML 与回查必须定位同一实际表");
         }
-        boolean allowed = false;
-        for (String entry : allowedTables) {
-            if (target.equals(resolve(connection, metadata, DmlGuard.table(entry), context, cache, pending))) {
-                allowed = true;
-                break;
-            }
-        }
-        if (!allowed) fail("目标表不属于 allowedTables");
         TableKey tableKey = new TableKey(context, target);
         // 读取或复用成功缓存的字段、唯一键及存储引擎信息，再按当前用例参数核对定位与写入范围。
         TableMetadata table = cache.tables.get(tableKey);
